@@ -1,2 +1,0 @@
-﻿signal_date,model,risk_pct,target_weights,entry_date,eval_date,port_ret_pct,spy_ret_pct,qqq_ret_pct,excess_spy_pct,status,logged_at_kst
-2026-11-30,US_Sector_Ens6,100%,XLV:41.8% | XLP:34.7% | XLE:11.9% | XLF:11.6%,2026-12-01,2026-12-18,-2.13%,-1.26%,+1.18%,-0.88%,보유중(14d),2026-12-21 21:28 KST
