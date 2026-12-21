@@ -53,13 +53,14 @@ TAA_CANDIDATES = {
     "Slow_Top3": ((63, 126, 252), 3),
 }
 
-MODEL_VERSION = "v1.0"
-PRIMARY_MODEL_NAME = "US_Factor_MomQ"
-WARMUP_DAYS = 252        # 12개월 모멘텀 + SPY 200일선 확보
-TOP_K = 10               # 기본 보유 종목 수
-BUFFER_RANK = 25         # 기존 보유 종목은 25위 이내면 유지 (회전율·세금 절감)
-BEAR_EXPOSURE = 0.50     # SPY <= SMA(200)일 때 주식 노출 비중 (나머지 50% SHY)
-COST_BPS = 15.0          # 개별주 편도 거래비용·슬리피지 15bps (보수적 가정)
+MODEL_VERSION = "v1.1"
+PRIMARY_MODEL_NAME = "US_Factor_InvVol"
+WARMUP_DAYS = 252        # 12개월 모멘텀 확보
+TOP_K = 10               # 보유 종목 수
+BUFFER_RANK = 25         # 기존 보유 종목은 25위 이내 유지 (회전율·세금 절감)
+BEAR_EXPOSURE = 1.00     # v1.1: SPY 200일선 국면필터 제거 (상시 100% · 크로스섹션 방어 섹터 자동 회전)
+WEIGHT_MODE = "inv_vol"  # v1.1: 60일 역변동성 가중 (초고변동성 종목 MDD 쏠림 방지)
+COST_BPS = 15.0          # 개별주 편도 거래비용·슬리피지 15bps
 LOOKAHEAD_CUTOFF = 60    # 선행편향 절단 테스트 (최근 60거래일)
 VALIDATION_MONTHS = 6    # 실전 투입 전 목표 봉인 검증 개월 수
 
@@ -71,7 +72,6 @@ def is_us_closed() -> tuple[bool, datetime.date]:
 
 
 def fetch_close_panel(period: str = "12y") -> tuple[pd.DataFrame, list[str]]:
-    """배치 다운로드 후 SPY 거래일 달력 기준으로 정렬 (신규 상장 종목도 기간 손실 없이 수용)."""
     closed, today_us = is_us_closed()
     raw = yf.download(
         tickers=ALL_FETCH_ASSETS,
@@ -101,13 +101,11 @@ def fetch_close_panel(period: str = "12y") -> tuple[pd.DataFrame, list[str]]:
     master_idx = close_df["SPY"].replace(0, np.nan).dropna().index
     close_df = close_df.reindex(master_idx).replace(0, np.nan)
 
-    # 벤치마크 7종 필수 유효성 확인
     for b in BENCH_ASSETS:
         if b not in close_df.columns or close_df[b].dropna().empty:
             raise RuntimeError(f"Missing benchmark data: {b}")
     close_df[BENCH_ASSETS] = close_df[BENCH_ASSETS].ffill().bfill()
 
-    # 개별주는 30거래일 이상 유효 데이터만 통과 (실제 편입은 252거래일 이후부터 허용)
     valid_stocks = [
         sym for sym in STOCK_UNIVERSE
         if sym in close_df.columns and int(close_df[sym].notna().sum()) >= 30
@@ -142,7 +140,7 @@ def score_stocks_at(
     p_21 = price_mat[idx_i - 21]
     p_126 = price_mat[idx_i - 126]
     p_252 = price_mat[idx_i - 252]
-    r_win = ret_mat[idx_i - 125 : idx_i + 1]  # idx_i-126 ~ idx_i 가격 기반 126개 수익률
+    r_win = ret_mat[idx_i - 125 : idx_i + 1]
 
     m12_1: dict[str, float] = {}
     m6_1: dict[str, float] = {}
@@ -194,11 +192,10 @@ def score_stocks_at(
     if mom_mode == "mom_pure":
         score = 0.50 * z12.loc[common] + 0.50 * z6.loc[common]
     elif mom_mode == "mom_riskadj":
-        score = 0.50 * zra.loc[common] + 0.50 * (z6.loc[common] / zlv.index.size * 0.0 + z6.loc[common])
         score = 0.60 * zra.loc[common] + 0.40 * z6.loc[common]
     elif mom_mode == "mom_lowvol":
         score = 0.65 * (0.55 * z12.loc[common] + 0.45 * z6.loc[common]) + 0.35 * zlv.loc[common]
-    else:  # primary: composite
+    else:
         score = 0.40 * z12.loc[common] + 0.30 * z6.loc[common] + 0.30 * zra.loc[common]
 
     return score.sort_values(ascending=False), raw_info
@@ -231,7 +228,7 @@ def build_weights_for_date(
     ret_mat: np.ndarray,
     idx_i: int,
     risk_budget: float,
-    weight_mode: str = "equal",
+    weight_mode: str = WEIGHT_MODE,
 ) -> dict[str, float]:
     w: dict[str, float] = {}
     if not selected or risk_budget <= 0.0:
@@ -268,7 +265,7 @@ def run_factor_engine(
     top_k: int = TOP_K,
     buffer_rank: int = BUFFER_RANK,
     bear_exposure: float = BEAR_EXPOSURE,
-    weight_mode: str = "equal",
+    weight_mode: str = WEIGHT_MODE,
     cost_bps: float = COST_BPS,
 ) -> dict:
     cols = valid_stocks + [SAFE_ASSET]
@@ -293,7 +290,7 @@ def run_factor_engine(
 
     for i in rebal_indices:
         scores, _ = score_stocks_at(px_stocks, ret_stocks, valid_stocks, i, mom_mode=mom_mode)
-        selected, rank_map = select_with_buffer(scores, prev_held, top_k=top_k, buffer_rank=buffer_rank)
+        selected, _ = select_with_buffer(scores, prev_held, top_k=top_k, buffer_rank=buffer_rank)
         regime_ok = bool(np.isfinite(spy_sma200.iloc[i]) and spy_px.iloc[i] > spy_sma200.iloc[i])
         risk_budget = 1.0 if regime_ok else bear_exposure
         w_map = build_weights_for_date(
@@ -312,7 +309,6 @@ def run_factor_engine(
         })
         prev_held = selected
 
-    # 시뮬레이션 (t-1까지 기존 비중 수익률 반영 → t일 exec_map 존재 시 종가 리밸런싱·비용 차감)
     ret_all = close_df[cols].pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan).fillna(0.0).values.astype(float)
     net_rets = np.zeros(n, dtype=float)
     one_way_to = np.zeros(n, dtype=float)
@@ -346,7 +342,7 @@ def run_factor_engine(
 
         net_rets[t] = gross_r - cost
 
-    # 실시간 프리뷰 (오늘 최신 종가 기준: 직전 월말 보유종목을 prev_held로 이어받아 버퍼 룰 미리보기)
+    # 실시간 프리뷰 (최신 종가 기준)
     last_i = n - 1
     live_scores, live_raw = score_stocks_at(px_stocks, ret_stocks, valid_stocks, last_i, mom_mode=mom_mode)
     live_prev_held = rebal_records[-1]["selected"]
@@ -377,7 +373,6 @@ def run_factor_engine(
 
 
 def compute_taa_v22_reference(close_df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
-    """1호 전략(Quant TAA v2.2: Ensemble_All6 + 5%p 밴드) 비교용 재현."""
     cols = TAA_RISK_ASSETS + [SAFE_ASSET]
     px = close_df[cols]
     daily_ret = px.pct_change(fill_method=None).fillna(0.0)
@@ -467,7 +462,6 @@ def verify_no_lookahead(
     full_res: dict,
     cutoff: int = LOOKAHEAD_CUTOFF,
 ) -> dict:
-    """Truncated Data Test: 최근 60거래일 절단 재실행 결과와 비중·수익률 100% 일치 검증."""
     if len(close_df) <= WARMUP_DAYS + cutoff + 40:
         return {"passed": False, "detail": "데이터 부족"}
 
@@ -515,7 +509,6 @@ def check_outliers(close_df: pd.DataFrame, syms: list[str], z_thresh: float = 4.
 
 
 def fetch_live_fundamentals(tickers: list[str]) -> dict[str, dict]:
-    """실전 매매 전 육안 점검용 라이브 펀더멘털 (백테스트 미사용 — 선행편향 차단)."""
     out: dict[str, dict] = {}
     for sym in tickers:
         try:
@@ -606,7 +599,6 @@ def update_factor_signal_log(
     last_rebal: dict,
     now_str: str,
 ) -> tuple[pd.DataFrame, dict]:
-    """완료된 월말 시그널 자동 봉인 및 6개월 실시간 누적 성과 추적."""
     cols = [
         "signal_date", "model", "regime", "target_weights", "entry_date", "eval_date",
         "port_ret_pct", "spy_ret_pct", "qqq_ret_pct", "excess_spy_pct", "status", "logged_at_kst",
@@ -626,7 +618,7 @@ def update_factor_signal_log(
         new_row = {
             "signal_date": sig_date,
             "model": PRIMARY_MODEL_NAME,
-            "regime": "Risk-On(100%)" if last_rebal["regime_ok"] else f"방어({int(BEAR_EXPOSURE*100)}%)",
+            "regime": "SPY>200d(참고)" if last_rebal["regime_ok"] else "SPY≤200d(참고)",
             "target_weights": weights_to_str(last_rebal["weights"]),
             "entry_date": "",
             "eval_date": "",
@@ -715,7 +707,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Quant Factor v1.0 — 미국 개별주 팩터·모멘텀 (3호 공격형 · 6M 검증)</title>
+<title>Quant Factor v1.1 — 미국 개별주 팩터·역변동성 (3호 공격형 · 6M 검증)</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>
   :root { color-scheme: dark; }
@@ -730,16 +722,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   ::-webkit-scrollbar-track { background: #191919; }
   ::-webkit-scrollbar-thumb { background: #2e2e2e; border-radius: 3px; }
   .card { background: #202020; border: 1px solid #2e2e2e; border-radius: 10px; padding: 8px 10px; }
-  .head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px; margin-bottom: 5px; }
+  .head { display: flex; flex-direction: column; gap: 2px; margin-bottom: 5px; padding-right: 95px; }
   .head h2 { font-size: 13px; font-weight: 700; color: #f3f3f3; }
-  .meta { font-size: 10px; color: #8b949e; }
+  .meta { font-size: 9.8px; color: #8b949e; }
   .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
   .diag-bar { display: flex; flex-wrap: wrap; gap: 5px; }
   .pill { font-size: 9.5px; padding: 2px 7px; border-radius: 5px; background: #191919; border: 1px solid #2e2e2e; color: #c9d1d9; }
   .pill.ok { border-color: #244a34; background: #16261d; color: #3fb950; font-weight: 600; }
   .pill.warn { border-color: #4c3f1d; background: #262115; color: #e3b341; font-weight: 600; }
   .pill.danger { border-color: #5a2626; background: #2b1818; color: #ff7b72; font-weight: 600; }
-  .pill.orange { border-color: #593b1a; background: #2a1d11; color: #ffa657; font-weight: 600; }
   .pill.blue { border-color: #1f4266; background: #132030; color: #58a6ff; font-weight: 600; }
   .tabs { display: inline-flex; gap: 4px; background: #161616; padding: 2px; border-radius: 6px; border: 1px solid #2e2e2e; }
   .tab-btn { border: none; background: transparent; color: #8b949e; font-size: 10px; font-weight: 700; padding: 3px 9px; border-radius: 4px; cursor: pointer; }
@@ -751,11 +742,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .panel { background: #191919; border: 1px solid #2c2c2c; border-radius: 8px; padding: 6px 8px; }
   .badge { display: inline-block; padding: 1.5px 7px; border-radius: 999px; font-size: 9.5px; font-weight: 700; background: #2a1d11; color: #ffa657; border: 1px solid #593b1a; }
-  .w-row { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 10.2px; }
-  .w-name { width: 120px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .w-row { display: flex; align-items: center; gap: 6px; margin: 2.5px 0; font-size: 10px; }
+  .w-name { width: 122px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .w-bar-bg { flex: 1; height: 6px; background: #262626; border-radius: 4px; overflow: hidden; }
   .w-bar { height: 100%; background: #ffa657; border-radius: 4px; }
-  .w-bar.safe { background: #e3b341; }
   .w-val { width: 42px; text-align: right; font-family: ui-monospace, Menlo, monospace; font-weight: 700; }
   table { width: 100%; border-collapse: collapse; font-size: 9.8px; }
   th, td { padding: 2px 5px; border-bottom: 1px solid #2a2a2a; text-align: left; font-variant-numeric: tabular-nums; line-height: 1.32; }
@@ -771,34 +761,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .tag-keep { color: #58a6ff; font-weight: 700; }
   .tag-sell { color: #ff7b72; font-weight: 700; }
   .tag-wait { color: #8b949e; }
-  .clip { max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #c9d1d9; }
-  .sub-note { margin-top: 4px; font-size: 9.4px; color: #8b949e; line-height: 1.38; }
-  .chart-box { background: #191919; border: 1px solid #2c2c2c; border-radius: 8px; padding: 6px; height: 145px; margin-top: 5px; }
-  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
+  .clip { max-width: 245px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #c9d1d9; }
+  .sub-note { margin-top: 4px; font-size: 9.3px; color: #8b949e; line-height: 1.35; }
+  .chart-box { background: #191919; border: 1px solid #2c2c2c; border-radius: 8px; padding: 5px; height: 135px; margin-top: 5px; }
+  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } .head { padding-right: 0; } }
 </style>
 </head>
 <body>
 <div class="card">
   <div class="head">
-    <h2>Quant Factor v1.0 — 미국 개별주 팩터·모멘텀 3호 (S&P 100 · Top 10 · Buffer 25 · 편도 15bps)</h2>
+    <h2>Quant Factor v1.1 — 미국 개별주 팩터·역변동성 3호 (S&P 100 · Top 10 · Buffer 25 · 60d InvVol · 필터OFF · 15bps)</h2>
     <div class="meta">참고 OOS: __OOS_PERIOD__ | 직전 월말 확정: __REBAL_DATE__ | 기준 종가: __LIVE_DATE__ | Updated: __NOW_STR__</div>
   </div>
 
   <div class="top-bar">
     <div class="diag-bar">__DIAG_BADGES__</div>
     <div class="tabs">
-      <button class="tab-btn active" onclick="switchTab('tab-live', this)">실전 검증 (시그널 · Top25 스캐너 · 봉인 로그)</button>
-      <button class="tab-btn" onclick="switchTab('tab-val', this)">Ablation · TAA 합산 · 연도별 성과</button>
+      <button class="tab-btn active" onclick="switchTab('tab-live', this)">1. 실전 요약 · 비중 · 봉인 로그</button>
+      <button class="tab-btn" onclick="switchTab('tab-scan', this)">2. Top 25 스캐너 · 펀더멘털</button>
+      <button class="tab-btn" onclick="switchTab('tab-val', this)">3. Ablation · TAA 합산 · 연도별</button>
     </div>
   </div>
 
+  <!-- TAB 1: 한 화면 맞춤 요약 -->
   <div id="tab-live" class="tab-pane active">
-    <div class="section-title" style="margin-top:2px;">1. 참고 백테스트 성과 비교 (생존자 편향 미제거 — 실제 투입 판단은 하단 5번 실시간 봉인 로그 기준)</div>
+    <div class="section-title" style="margin-top:2px;">1. 참고 백테스트 성과 비교 (생존자 편향 미제거 — 실전 투입 판단은 하단 4번 실시간 봉인 로그 기준)</div>
     <table>
       <thead>
         <tr>
           <th>전략 구분</th><th>연복리(CAGR)</th><th>순샤프</th><th>최대낙폭(MDD)</th>
-          <th>MDD 최대기간</th><th>칼마</th><th>월간 승률</th><th>평균 주식노출</th><th>연 회전율</th>
+          <th>MDD 최대기간</th><th>칼마</th><th>월간 승률</th><th>연 변동성</th><th>연 회전율</th>
         </tr>
       </thead>
       <tbody>__PERF_ROWS__</tbody>
@@ -809,7 +801,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="grid-2" style="margin-top: 6px;">
       <div class="panel">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-          <span style="font-size:11px; font-weight:700;">2. 실시간 목표 비중 미리보기 (오늘 월말 가정)</span>
+          <span style="font-size:11px; font-weight:700;">2. 실시간 목표 비중 미리보기 (60일 역변동성)</span>
           <span class="badge">__REGIME_BADGE__</span>
         </div>
         __WEIGHT_BARS__
@@ -822,26 +814,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <thead><tr><th>항목</th><th>현재 수치</th><th>기준 · 해석</th></tr></thead>
           <tbody>__SUB_ROWS__</tbody>
         </table>
-        <div class="sub-note">* <b>생존자 편향 주의:</b> 백테스트보다 앞으로 쌓이는 월말 봉인 로그(<b>quant_factor_signals_log.csv</b>)의 SPY·QQQ 대비 성과가 진짜 OOS입니다.</div>
+        <div class="sub-note">* <b>v1.1 변경:</b> 역효과가 확인된 SPY 200일선 필터를 제거(단순화)하고, 고변동성 쏠림 방어를 위해 <b>60일 역변동성(InvVol)</b>을 적용했습니다.</div>
       </div>
     </div>
 
-    <div class="section-title">4. S&P 100 팩터 랭킹 Top 25 스캐너 (기준 종가: __LIVE_DATE__ · 펀더멘털은 실전 육안 점검용)</div>
+    <div class="section-title">4. 월말 실전 봉인 로그 (6개월 페이퍼 검증용 · quant_factor_signals_log.csv · 최근 6건)</div>
     <table>
       <thead>
         <tr>
-          <th>순위</th><th>티커</th><th>섹터</th><th>팩터점수</th><th>12-1M</th><th>6-1M</th>
-          <th>6M변동성</th><th>ROE</th><th>OPM</th><th>PER</th><th>D/E</th><th>상태</th>
-        </tr>
-      </thead>
-      <tbody>__SCAN_ROWS__</tbody>
-    </table>
-
-    <div class="section-title">5. 월말 실전 봉인 로그 (6개월 페이퍼 검증용 · quant_factor_signals_log.csv)</div>
-    <table>
-      <thead>
-        <tr>
-          <th>시그널일</th><th>국면</th><th>봉인 목표 비중</th><th>진입일</th><th>평가일</th>
+          <th>시그널일</th><th>모델</th><th>시장참고</th><th>봉인 목표 비중</th><th>진입일</th><th>평가일</th>
           <th>모델</th><th>SPY</th><th>QQQ</th><th>vs SPY</th><th>상태</th>
         </tr>
       </thead>
@@ -849,10 +830,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </table>
   </div>
 
+  <!-- TAB 2: Top 25 스캐너 전용 -->
+  <div id="tab-scan" class="tab-pane">
+    <div class="section-title" style="margin-top:2px;">S&P 100 팩터 랭킹 Top 25 스캐너 (기준 종가: __LIVE_DATE__ · 펀더멘털은 실전 육안 점검용 · 백테스트 미사용)</div>
+    <table>
+      <thead>
+        <tr>
+          <th>순위</th><th>티커</th><th>섹터</th><th>팩터점수</th><th>12-1M</th><th>6-1M</th>
+          <th>6M변동성</th><th>목표비중</th><th>ROE</th><th>OPM</th><th>PER</th><th>D/E</th><th>상태</th>
+        </tr>
+      </thead>
+      <tbody>__SCAN_ROWS__</tbody>
+    </table>
+    <div class="sub-note">* <b>목표비중:</b> 10종목 선발 후 최근 60거래일 일간 변동성의 역수(1/σ)에 비례 배분 — 변동성이 큰 반도체·성장주 비중을 자동 조절해 MDD를 제어합니다. 붉은색 ROE/OPM은 적자 경고입니다.</div>
+  </div>
+
+  <!-- TAB 3: Ablation & 연도별 -->
   <div id="tab-val" class="tab-pane">
     <div class="grid-2" style="margin-top: 2px;">
       <div class="panel">
-        <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">A. 1호(TAA v2.2) + 3호(Factor v1.0) 분산·합산 시너지</div>
+        <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">A. 1호(TAA v2.2) + 3호(Factor v1.1) 분산·합산 시너지</div>
         <table>
           <thead><tr><th>진단 항목</th><th>측정 수치</th><th>해석</th></tr></thead>
           <tbody>__SYNERGY_ROWS__</tbody>
@@ -869,9 +866,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <div class="panel" style="margin-top: 8px;">
-      <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">C. 연도별 수익률 비교 (강세장 돌파력 vs 하락장 방어력 확인)</div>
+      <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">C. 연도별 수익률 비교 (v1.1 역변동성 vs 동일비중 초공격 vs 벤치마크)</div>
       <table>
-        <thead><tr><th>연도</th><th>Factor v1.0 (3호)</th><th>국면필터 OFF</th><th>TAA v2.2 (1호)</th><th>SPY</th><th>QQQ</th></tr></thead>
+        <thead><tr><th>연도</th><th>Factor v1.1 (InvVol)</th><th>동일비중 (Equal)</th><th>TAA v2.2 (1호)</th><th>SPY</th><th>QQQ</th></tr></thead>
         <tbody>__YEARLY_ROWS__</tbody>
       </table>
       <div class="sub-note">__CONSISTENCY_NOTE__</div>
@@ -886,18 +883,19 @@ window._eqChart = new Chart(document.getElementById('eqChart'), {
   data: {
     labels: chartData.labels,
     datasets: [
-      { label: 'Factor v1.0 (3호 · 주력)', data: chartData.fac, borderColor: '#ffa657', borderWidth: 2.2, pointRadius: 0 },
+      { label: 'Factor v1.1 (주력 · InvVol)', data: chartData.fac, borderColor: '#ffa657', borderWidth: 2.2, pointRadius: 0 },
+      { label: 'Factor 동일비중 (초공격)', data: chartData.eqw, borderColor: '#ff7b72', borderWidth: 1.4, borderDash: [3, 2], pointRadius: 0 },
       { label: '합산 (TAA 70 + Factor 30)', data: chartData.b70, borderColor: '#3fb950', borderWidth: 1.9, pointRadius: 0 },
-      { label: 'QQQ 단순보유', data: chartData.qqq, borderColor: '#bc8cff', borderWidth: 1.4, borderDash: [4, 3], pointRadius: 0 },
-      { label: 'TAA v2.2 (1호)', data: chartData.taa, borderColor: '#58a6ff', borderWidth: 1.3, pointRadius: 0 },
-      { label: 'SPY 단순보유', data: chartData.spy, borderColor: '#8b949e', borderWidth: 1.1, pointRadius: 0 }
+      { label: 'QQQ 단순보유', data: chartData.qqq, borderColor: '#bc8cff', borderWidth: 1.3, borderDash: [4, 3], pointRadius: 0 },
+      { label: 'TAA v2.2 (1호)', data: chartData.taa, borderColor: '#58a6ff', borderWidth: 1.2, pointRadius: 0 },
+      { label: 'SPY 단순보유', data: chartData.spy, borderColor: '#8b949e', borderWidth: 1.0, pointRadius: 0 }
     ]
   },
   options: {
     responsive: true, maintainAspectRatio: false,
     interaction: { mode: 'index', intersect: false },
     plugins: {
-      legend: { labels: { color: '#c9d1d9', font: { size: 9.5 }, boxWidth: 11, padding: 6 } },
+      legend: { labels: { color: '#c9d1d9', font: { size: 9.2 }, boxWidth: 10, padding: 5 } },
       tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}` } }
     },
     scales: {
@@ -926,19 +924,19 @@ def main() -> None:
     close_df, valid_stocks = fetch_close_panel(period="12y")
     daily_ret = close_df.pct_change(fill_method=None).fillna(0.0)
 
-    # 1) 주력 엔진(Factor v1.0) & 비교군
+    # 1) 주력 엔진(Factor v1.1: 필터OFF + 60일 역변동성) & 비교군
     fac_res = run_factor_engine(
         close_df, valid_stocks,
         mom_mode="composite", top_k=TOP_K, buffer_rank=BUFFER_RANK,
-        bear_exposure=BEAR_EXPOSURE, weight_mode="equal", cost_bps=COST_BPS,
+        bear_exposure=BEAR_EXPOSURE, weight_mode=WEIGHT_MODE, cost_bps=COST_BPS,
     )
-    fac_noreg = run_factor_engine(close_df, valid_stocks, bear_exposure=1.00, cost_bps=COST_BPS)
-    fac_fullcash = run_factor_engine(close_df, valid_stocks, bear_exposure=0.00, cost_bps=COST_BPS)
-    fac_nobuf = run_factor_engine(close_df, valid_stocks, buffer_rank=TOP_K, cost_bps=COST_BPS)
-    fac_invvol = run_factor_engine(close_df, valid_stocks, weight_mode="inv_vol", cost_bps=COST_BPS)
-    fac_puremom = run_factor_engine(close_df, valid_stocks, mom_mode="mom_pure", cost_bps=COST_BPS)
-    fac_cost30 = run_factor_engine(close_df, valid_stocks, cost_bps=30.0)
-    fac_top15 = run_factor_engine(close_df, valid_stocks, top_k=15, buffer_rank=30, cost_bps=COST_BPS)
+    fac_equal = run_factor_engine(close_df, valid_stocks, bear_exposure=1.00, weight_mode="equal", cost_bps=COST_BPS)
+    fac_v10 = run_factor_engine(close_df, valid_stocks, bear_exposure=0.50, weight_mode="equal", cost_bps=COST_BPS)
+    fac_inv_reg = run_factor_engine(close_df, valid_stocks, bear_exposure=0.50, weight_mode="inv_vol", cost_bps=COST_BPS)
+    fac_nobuf = run_factor_engine(close_df, valid_stocks, buffer_rank=TOP_K, bear_exposure=1.00, weight_mode="inv_vol", cost_bps=COST_BPS)
+    fac_puremom = run_factor_engine(close_df, valid_stocks, mom_mode="mom_pure", bear_exposure=1.00, weight_mode="inv_vol", cost_bps=COST_BPS)
+    fac_cost30 = run_factor_engine(close_df, valid_stocks, bear_exposure=1.00, weight_mode="inv_vol", cost_bps=30.0)
+    fac_top15 = run_factor_engine(close_df, valid_stocks, top_k=15, buffer_rank=30, bear_exposure=1.00, weight_mode="inv_vol", cost_bps=COST_BPS)
 
     taa_r, taa_to = compute_taa_v22_reference(close_df)
 
@@ -947,7 +945,8 @@ def main() -> None:
 
     fr = fac_res["net_r"].iloc[oos_slice]
     fto = fac_res["one_way_to"].iloc[oos_slice]
-    fexp = fac_res["risk_exp"].iloc[oos_slice]
+    eqr = fac_equal["net_r"].iloc[oos_slice]
+    eqto = fac_equal["one_way_to"].iloc[oos_slice]
     tr = taa_r.iloc[oos_slice]
     tto = taa_to.iloc[oos_slice]
     sr = daily_ret["SPY"].iloc[oos_slice]
@@ -955,10 +954,10 @@ def main() -> None:
 
     b70_r = combine_monthly(tr, fr, 0.70, 0.30)
 
-    st_fac = calc_metrics(fr, fto, fexp)
-    st_noreg = calc_metrics(fac_noreg["net_r"].iloc[oos_slice], fac_noreg["one_way_to"].iloc[oos_slice], fac_noreg["risk_exp"].iloc[oos_slice])
-    st_b70 = calc_metrics(b70_r, 0.70 * tto + 0.30 * fto, None)
-    st_taa = calc_metrics(tr, tto, None)
+    st_fac = calc_metrics(fr, fto)
+    st_eq = calc_metrics(eqr, eqto)
+    st_b70 = calc_metrics(b70_r, 0.70 * tto + 0.30 * fto)
+    st_taa = calc_metrics(tr, tto)
     st_spy = calc_metrics(sr)
     st_qqq = calc_metrics(qr)
 
@@ -966,7 +965,7 @@ def main() -> None:
     la = verify_no_lookahead(close_df, valid_stocks, fac_res, cutoff=LOOKAHEAD_CUTOFF)
     out_check = check_outliers(close_df, list(fac_res["live_selected"]) + ["SPY", "QQQ"])
 
-    # 3) 봉인 로그 갱신 (6개월 실시간 검증)
+    # 3) 봉인 로그 갱신
     now_str = datetime.now(TZ_KR).strftime("%Y-%m-%d %H:%M KST")
     live_date = close_df.index[-1].strftime("%Y-%m-%d")
     last_rebal = fac_res["rebal_records"][-1]
@@ -986,9 +985,9 @@ def main() -> None:
 
     # 5) 성과 비교 표
     perf_list = [
-        ("Factor v1.0 (3호 · 주력 · Top10/B25)", st_fac, "hl"),
-        ("합산 (TAA 70% + Factor 30%)", st_b70, "hl2"),
-        ("Factor 국면필터 OFF (항상 100%)", st_noreg, ""),
+        ("Factor v1.1 (3호 주력 · 60d InvVol · 필터OFF)", st_fac, "hl"),
+        ("합산 (TAA 70% + Factor v1.1 30%)", st_b70, "hl2"),
+        ("Factor 동일비중 (Equal · 필터OFF · 초공격)", st_eq, ""),
         ("TAA v2.2 (1호 · 월간 ETF 모멘텀)", st_taa, ""),
         ("QQQ 단순보유 (고성장 비교군)", st_qqq, ""),
         ("SPY 단순보유 (기준 벤치마크)", st_spy, ""),
@@ -996,14 +995,13 @@ def main() -> None:
     perf_rows = []
     for label, st, rc in perf_list:
         attr = f" class='{rc}'" if rc else ""
-        sh_cls = "pos" if st["sharpe"] >= 1.0 else ("ok" if st["sharpe"] >= 0.75 else "warn")
-        exp_str = f"{st['avg_exp']:.1f}%" if "Factor" in label and "합산" not in label else "-"
+        sh_cls = "pos" if st["sharpe"] >= 1.0 else ("ok" if st["sharpe"] >= 0.80 else "warn")
         to_str = f"{st['ann_to']:.0f}%" if st["ann_to"] > 0 else "-"
         perf_rows.append(
             f"<tr{attr}><td><b>{label}</b></td><td>{st['cagr']:+.2f}%</td>"
             f"<td class='{sh_cls}'>{st['sharpe']:.2f}</td><td>{st['mdd']:.1f}%</td>"
             f"<td>{st['mdd_dur_days']}일 ({st['mdd_dur_mo']:.1f}m)</td><td>{st['calmar']:.2f}</td>"
-            f"<td>{st['win_rate']:.1f}%</td><td>{exp_str}</td><td>{to_str}</td></tr>"
+            f"<td>{st['win_rate']:.1f}%</td><td>{st['vol']:.1f}%</td><td>{to_str}</td></tr>"
         )
 
     # 6) 실시간 목표 비중 바 & 섹터 집중도 경고
@@ -1012,28 +1010,19 @@ def main() -> None:
     weight_bars = []
     for sym, w_val in sorted(live_w.items(), key=lambda x: (-x[1], x[0])):
         pct = w_val * 100.0
-        if sym == SAFE_ASSET:
-            lbl = "SHY · 단기국채"
-            bar_cls = "w-bar safe"
-        else:
-            sec = STOCK_SECTORS.get(sym, "기타")
-            sec_totals[sec] = sec_totals.get(sec, 0.0) + pct
-            lbl = f"{sym} · {sec}"
-            bar_cls = "w-bar"
+        sec = STOCK_SECTORS.get(sym, "기타")
+        sec_totals[sec] = sec_totals.get(sec, 0.0) + pct
+        lbl = f"{sym} · {sec}"
         weight_bars.append(
             f"<div class='w-row'><span class='w-name'>{lbl}</span>"
-            f"<div class='w-bar-bg'><div class='{bar_cls}' style='width:{min(100.0, pct * 2.5):.1f}%'></div></div>"
+            f"<div class='w-bar-bg'><div class='w-bar' style='width:{min(100.0, pct * 4.0):.1f}%'></div></div>"
             f"<span class='w-val'>{pct:.1f}%</span></div>"
         )
     sec_sorted = sorted(sec_totals.items(), key=lambda x: -x[1])
     sec_str = " / ".join(f"{k} {v:.0f}%" for k, v in sec_sorted[:4])
     top_sec_warn = " · <b style='color:#ff7b72'>섹터 쏠림 주의(50%↑)</b>" if (sec_sorted and sec_sorted[0][1] >= 50.0) else ""
     sector_note = f"* 상위 섹터 비중: {sec_str}{top_sec_warn}"
-    regime_badge = (
-        f"Risk-On 100% (SPY 200일선 {fac_res['spy_vs_sma200']:+.1f}%)"
-        if fac_res["live_regime_ok"]
-        else f"방어 50% (SPY 200일선 {fac_res['spy_vs_sma200']:+.1f}%)"
-    )
+    regime_badge = f"상시 100% · InvVol (SPY 200d {fac_res['spy_vs_sma200']:+.1f}%)"
 
     # 7) 6개월 봉인 진행 현황 & 월말 교체 미리보기
     prev_set = set(fac_res["live_prev_held"])
@@ -1047,10 +1036,10 @@ def main() -> None:
         f"<tr><td>SPY / QQQ 동일기간</td><td>{fwd['cum_spy_pct']:+.2f}% / {fwd['cum_qqq_pct']:+.2f}%</td><td>초과(vs SPY): <span class='{ex_cls}'>{fwd['excess_spy_pct']:+.2f}%p</span></td></tr>",
         f"<tr><td>신규 편입 예상 ({len(to_buy)})</td><td class='tag-buy'>{', '.join(to_buy) if to_buy else '없음'}</td><td>오늘 종가가 월말일 경우</td></tr>",
         f"<tr><td>편출 예상 ({len(to_sell)})</td><td class='tag-sell'>{', '.join(to_sell) if to_sell else '없음'}</td><td>버퍼({BUFFER_RANK}위) 밖 이탈 종목</td></tr>",
-        f"<tr><td>라이브 종목 교체율</td><td>{len(to_buy) * 10}% 편도</td><td>10종목 동일 비중 기준</td></tr>",
+        f"<tr><td>종목 교체 예정</td><td>{len(to_buy)} / {TOP_K}종목</td><td>역변동성 비중 매월 리밸런싱</td></tr>",
     ])
 
-    # 8) Top 25 스캐너 + 실시간 펀더멘털 (백테스트 미사용)
+    # 8) Top 25 스캐너 + 실시간 펀더멘털 (Tab 2)
     top25_syms = list(fac_res["live_scores"].index[:25])
     fund_map = fetch_live_fundamentals(top25_syms)
     scan_rows = []
@@ -1058,6 +1047,8 @@ def main() -> None:
         sc = float(fac_res["live_scores"].loc[sym])
         raw_d = fac_res["live_raw"].get(sym, {})
         fm = fund_map.get(sym, {"roe": "-", "opm": "-", "fpe": "-", "de": "-", "warn": False})
+        tw = live_w.get(sym, 0.0) * 100.0
+        tw_str = f"<span class='org'>{tw:.1f}%</span>" if tw > 0 else "-"
         if sym in curr_set and sym in prev_set:
             st_html = "<span class='tag-keep'>유지(버퍼)</span>"
         elif sym in curr_set:
@@ -1071,17 +1062,17 @@ def main() -> None:
             f"<tr><td>{r_idx}</td><td><b>{sym}</b></td><td>{STOCK_SECTORS.get(sym, '-')}</td>"
             f"<td class='org'>{sc:+.2f}</td><td>{raw_d.get('mom_12_1', 0.0):+.1f}%</td>"
             f"<td>{raw_d.get('mom_6_1', 0.0):+.1f}%</td><td>{raw_d.get('vol_126', 0.0):.1f}%</td>"
-            f"<td{w_cls}>{fm['roe']}</td><td{w_cls}>{fm['opm']}</td><td>{fm['fpe']}</td>"
-            f"<td>{fm['de']}</td><td>{st_html}</td></tr>"
+            f"<td>{tw_str}</td><td{w_cls}>{fm['roe']}</td><td{w_cls}>{fm['opm']}</td>"
+            f"<td>{fm['fpe']}</td><td>{fm['de']}</td><td>{st_html}</td></tr>"
         )
 
-    # 9) 봉인 로그 표 (최근 8건)
+    # 9) 봉인 로그 표 (최근 6건)
     log_rows = []
-    for _, r in log_df.head(8).iterrows():
+    for _, r in log_df.head(6).iterrows():
         ex = r["excess_spy_pct"]
         ex_c = "pos" if str(ex).startswith("+") else ("danger" if str(ex).startswith("-") else "")
         log_rows.append(
-            f"<tr><td>{r['signal_date']}</td><td>{r['regime']}</td>"
+            f"<tr><td>{r['signal_date']}</td><td>{r['model']}</td><td>{r['regime']}</td>"
             f"<td class='clip' title='{r['target_weights']}'>{r['target_weights']}</td>"
             f"<td>{r['entry_date'] or '대기'}</td><td>{r['eval_date'] or '대기'}</td>"
             f"<td>{r['port_ret_pct'] or '대기'}</td><td>{r['spy_ret_pct'] or '-'}</td>"
@@ -1089,62 +1080,61 @@ def main() -> None:
             f"<td>{r['status']}</td></tr>"
         )
 
-    # 10) Tab 2 — 시너지 · Ablation · 연도별
+    # 10) Tab 3 — 시너지 · Ablation · 연도별
     corr_taa = float(fr.corr(tr))
     corr_spy = float(fr.corr(sr))
     corr_qqq = float(fr.corr(qr))
     sh_gain = st_b70["sharpe"] - st_taa["sharpe"]
     cagr_gain = st_b70["cagr"] - st_taa["cagr"]
     synergy_rows = "".join([
-        f"<tr><td><b>1호(TAA) vs 3호(Factor) 일간 상관계수</b></td><td class='org'>{corr_taa:+.2f}</td><td>낮을수록 포트폴리오 결합 시너지 상승</td></tr>",
+        f"<tr><td><b>1호(TAA) vs 3호(Factor v1.1) 상관계수</b></td><td class='org'>{corr_taa:+.2f}</td><td>낮을수록 포트폴리오 결합 시너지 상승</td></tr>",
         f"<tr><td>3호 vs SPY / QQQ 상관계수</td><td>{corr_spy:+.2f} / {corr_qqq:+.2f}</td><td>주식 베타 특성 확인</td></tr>",
         f"<tr><td>합산(70:30) CAGR · 샤프 변화</td><td class='pos'>{cagr_gain:+.2f}%p / {sh_gain:+.2f}</td><td>TAA 단독 대비 증폭 효과</td></tr>",
         f"<tr><td>합산(70:30) MDD</td><td>{st_b70['mdd']:.1f}%</td><td>Factor 단독({st_fac['mdd']:.1f}%) 대비 방어</td></tr>",
     ])
 
     ablation_items = [
-        ("기준: Factor v1.0 (Top10 · B25 · 15bps)", st_fac, True),
+        ("기준: Factor v1.1 (InvVol · 필터OFF · 15bps)", st_fac, True),
         ("비용 2배 스트레스 (편도 30bps)", calc_metrics(fac_cost30["net_r"].iloc[oos_slice], fac_cost30["one_way_to"].iloc[oos_slice]), False),
-        ("국면필터 OFF (항상 주식 100%)", st_noreg, False),
-        ("국면필터 강화 (200일선↓ SHY 100%)", calc_metrics(fac_fullcash["net_r"].iloc[oos_slice], fac_fullcash["one_way_to"].iloc[oos_slice]), False),
-        ("버퍼 룰 제거 (Top10 즉시 교체)", calc_metrics(fac_nobuf["net_r"].iloc[oos_slice], fac_nobuf["one_way_to"].iloc[oos_slice]), False),
-        ("역변동성 비중 (60일 InvVol)", calc_metrics(fac_invvol["net_r"].iloc[oos_slice], fac_invvol["one_way_to"].iloc[oos_slice]), False),
-        ("순수 모멘텀만 (위험조정 제외)", calc_metrics(fac_puremom["net_r"].iloc[oos_slice], fac_puremom["one_way_to"].iloc[oos_slice]), False),
-        ("분산 확대 (Top15 · Buffer 30)", calc_metrics(fac_top15["net_r"].iloc[oos_slice], fac_top15["one_way_to"].iloc[oos_slice]), False),
+        ("동일비중 변형 (Equal · 필터OFF · 초공격)", st_eq, False),
+        ("구버전 v1.0 (Equal + SPY 200d 50% 방어)", calc_metrics(fac_v10["net_r"].iloc[oos_slice], fac_v10["one_way_to"].iloc[oos_slice]), False),
+        ("국면필터 추가 (InvVol + SPY 200d 50%)", calc_metrics(fac_inv_reg["net_r"].iloc[oos_slice], fac_inv_reg["one_way_to"].iloc[oos_slice]), False),
+        ("버퍼 룰 제거 (Top10 즉시 교체 · InvVol)", calc_metrics(fac_nobuf["net_r"].iloc[oos_slice], fac_nobuf["one_way_to"].iloc[oos_slice]), False),
+        ("순수 모멘텀만 (위험조정 제외 · InvVol)", calc_metrics(fac_puremom["net_r"].iloc[oos_slice], fac_puremom["one_way_to"].iloc[oos_slice]), False),
+        ("분산 확대 (Top15 · Buffer 30 · InvVol)", calc_metrics(fac_top15["net_r"].iloc[oos_slice], fac_top15["one_way_to"].iloc[oos_slice]), False),
     ]
     ablation_rows = []
     for lbl, st, is_base in ablation_items:
         cls = " class='hl'" if is_base else ""
-        sh_cls = "pos" if st["sharpe"] >= 1.0 else ("ok" if st["sharpe"] >= 0.75 else "warn")
+        sh_cls = "pos" if st["sharpe"] >= 1.0 else ("ok" if st["sharpe"] >= 0.80 else "warn")
         ablation_rows.append(
             f"<tr{cls}><td>{lbl}</td><td>{st['cagr']:+.2f}%</td><td class='{sh_cls}'>{st['sharpe']:.2f}</td>"
             f"<td>{st['mdd']:.1f}%</td><td>{st['mdd_dur_days']}일</td><td>{st['ann_to']:.0f}%</td></tr>"
         )
 
     yr_df = pd.DataFrame({
-        "fac": fr, "noreg": fac_noreg["net_r"].iloc[oos_slice],
-        "taa": tr, "spy": sr, "qqq": qr,
+        "fac": fr, "eqw": eqr, "taa": tr, "spy": sr, "qqq": qr,
     })
     yr_rets = ((1.0 + yr_df).resample("YE").prod() - 1.0) * 100.0
     yearly_rows = []
     for dt_y, row_y in yr_rets.tail(10).iterrows():
         yr_lbl = str(dt_y.year) + (" (YTD)" if dt_y.year == close_df.index[-1].year else "")
         cells = []
-        for col in ("fac", "noreg", "taa", "spy", "qqq"):
+        for col in ("fac", "eqw", "taa", "spy", "qqq"):
             v = float(row_y[col])
             cc = "pos" if v > 0 else ("danger" if v < 0 else "")
             cells.append(f"<td class='{cc}'>{v:+.1f}%</td>")
         yearly_rows.append(f"<tr><td><b>{yr_lbl}</b></td>{''.join(cells)}</tr>")
 
     consistency_note = (
-        f"* Factor v1.0 현재 낙폭 지속: {st_fac['cur_dd_days']}거래일 | "
+        f"* Factor v1.1 현재 낙폭 지속: {st_fac['cur_dd_days']}거래일 | "
         f"합산(70:30) 현재 낙폭 지속: {st_b70['cur_dd_days']}거래일 | "
         f"※ 생존자 편향 미제거 참고 수치이므로 6개월 실시간 봉인 성과 확인 후 투입 권장."
     )
 
-    # 11) 차트 JSON (주간 샘플링)
     eq_df = pd.DataFrame({
         "fac": st_fac["equity"] * 100.0,
+        "eqw": st_eq["equity"] * 100.0,
         "b70": st_b70["equity"] * 100.0,
         "qqq": st_qqq["equity"] * 100.0,
         "taa": st_taa["equity"] * 100.0,
@@ -1153,6 +1143,7 @@ def main() -> None:
     chart_payload = {
         "labels": [d.strftime("%Y-%m-%d") for d in eq_df.index],
         "fac": [round(float(x), 2) for x in eq_df["fac"]],
+        "eqw": [round(float(x), 2) for x in eq_df["eqw"]],
         "b70": [round(float(x), 2) for x in eq_df["b70"]],
         "qqq": [round(float(x), 2) for x in eq_df["qqq"]],
         "taa": [round(float(x), 2) for x in eq_df["taa"]],
