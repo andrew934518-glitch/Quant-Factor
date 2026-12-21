@@ -1,2 +1,0 @@
-﻿signal_date,model,regime,target_weights,entry_date,eval_date,port_ret_pct,spy_ret_pct,qqq_ret_pct,excess_spy_pct,status,logged_at_kst
-2026-11-30,US_Factor_MomQ,Risk-On(100%),AMD:10.0% | COP:10.0% | CVX:10.0% | DELL:10.0% | INTC:10.0% | JNJ:10.0% | MU:10.0% | PANW:10.0% | SNDK:10.0% | XOM:10.0%,2026-12-01,2026-12-18,+1.36%,-1.26%,+1.18%,+2.61%,보유중(14d),2026-12-21 20:46 KST
