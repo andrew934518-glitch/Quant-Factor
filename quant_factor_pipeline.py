@@ -17,30 +17,32 @@ except Exception:
     TZ_KR = timezone(timedelta(hours=9))
     TZ_US = timezone(timedelta(hours=-5))
 
-# S&P 500 공식 11개 GICS 섹터 SPDR ETF (사후 테마 선정 배제 · 생존자 편향 0%)
-SECTOR_META = {
-    "XLK": ("IT · 기술", "성장/반도체·SW"),
-    "XLF": ("금융", "은행·보험·결제"),
-    "XLV": ("헬스케어", "제약·바이오·의료"),
-    "XLE": ("에너지", "정유·석유·가스"),
-    "XLI": ("산업재", "방산·항공·기계"),
-    "XLY": ("경기소비재", "이커머스·자동차·유통"),
-    "XLP": ("필수소비재", "식품·생활용품 방어"),
-    "XLU": ("유틸리티", "전력·가스·금리민감"),
-    "XLB": ("소재", "화학·금속·원자재"),
-    "XLRE": ("리츠 · 부동산", "데이터센터·물류리츠"),
-    "XLC": ("통신 · 미디어", "플랫폼·통신·엔터"),
-}
-SECTOR_ASSETS = list(SECTOR_META.keys())
+# 1호 원형(TAA v2.2) 시그널 산출용 기초 1x ETF 7종
+BASE_RISK_ASSETS = ["SPY", "QQQ", "EWY", "EFA", "GLD", "TLT"]
 SAFE_ASSET = "SHY"
-ALL_SECTOR_COLS = SECTOR_ASSETS + [SAFE_ASSET]
+BASE_COLS = BASE_RISK_ASSETS + [SAFE_ASSET]
 
-# 1호(TAA v2.2) 비교용 벤치마크
-TAA_RISK_ASSETS = ["SPY", "QQQ", "EWY", "EFA", "GLD", "TLT"]
-BENCH_ASSETS = list(dict.fromkeys(TAA_RISK_ASSETS + [SAFE_ASSET]))
-ALL_FETCH_ASSETS = list(dict.fromkeys(SECTOR_ASSETS + BENCH_ASSETS))
+# 실제 레버리지 ETF 6종 (모두 2010년 2월 이전 상장 · 실제 보수·차입비용·변동성 끌림 반영)
+LEV_ASSETS = ["SSO", "QLD", "UGL", "UBT", "UPRO", "TQQQ"]
+ALL_EXEC_COLS = BASE_COLS + LEV_ASSETS
 
-# 6개 서브 모델 (속도 3종 × 집중도 2종 — 기존 TAA v2.2와 동일 규율)
+ETF_META = {
+    "SPY": ("미국 S&P 500 (1x)", 1.0),
+    "QQQ": ("미국 나스닥 100 (1x)", 1.0),
+    "EWY": ("한국 MSCI (1x)", 1.0),
+    "EFA": ("선진국 EAFE (1x)", 1.0),
+    "GLD": ("금 현물 (1x)", 1.0),
+    "TLT": ("미국 20년+ 장기채 (1x)", 1.0),
+    "SHY": ("미국 1-3년 단기채 (대피)", 1.0),
+    "SSO": ("S&P 500 2배 (ProShares)", 2.0),
+    "QLD": ("나스닥 100 2배 (ProShares)", 2.0),
+    "UGL": ("금 2배 (ProShares)", 2.0),
+    "UBT": ("미국 장기채 2배 (ProShares)", 2.0),
+    "UPRO": ("S&P 500 3배 (경고 비교)", 3.0),
+    "TQQQ": ("나스닥 100 3배 (경고 비교)", 3.0),
+}
+
+# 기존 TAA v2.2와 100% 동일한 6개 서브 모델 (신규 파라미터 0개)
 SUB_CANDIDATES = {
     "Fast_Top2": ((21, 63, 126), 2),
     "Fast_Top3": ((21, 63, 126), 3),
@@ -49,16 +51,14 @@ SUB_CANDIDATES = {
     "Slow_Top2": ((63, 126, 252), 2),
     "Slow_Top3": ((63, 126, 252), 3),
 }
-TOP2_ONLY_KEYS = ["Fast_Top2", "Bal_Top2", "Slow_Top2"]
-TOP3_ONLY_KEYS = ["Fast_Top3", "Bal_Top3", "Slow_Top3"]
 
 MODEL_VERSION = "v1.0"
-PRIMARY_MODEL_NAME = "US_Sector_Ens6"
-WARMUP_DAYS = 252        # 12개월 모멘텀 확보
-BAND_THRESHOLD = 0.05    # ±5%p 비중 밴드 필터
-COST_BPS = 10.0          # 미국 대형 SPDR ETF 편도 10bps (스트레스 20bps 병기)
-LOOKAHEAD_CUTOFF = 60    # 선행편향 절단 테스트 (최근 60거래일)
-VALIDATION_MONTHS = 6    # 실전 투입 전 목표 봉인 검증 개월 수
+PRIMARY_MODEL_NAME = "SmartLev_Eq2x"
+WARMUP_DAYS = 252
+BAND_THRESHOLD = 0.05
+COST_BPS = 10.0
+LOOKAHEAD_CUTOFF = 60
+VALIDATION_MONTHS = 6
 
 
 def is_us_closed() -> tuple[bool, datetime.date]:
@@ -68,10 +68,10 @@ def is_us_closed() -> tuple[bool, datetime.date]:
 
 
 def fetch_close_panel(period: str = "12y") -> pd.DataFrame:
-    """SPY 거래일 달력 기준 정렬 (후발 상장 XLRE·XLC는 bfill 절대 금지 — 엄격 인과)."""
+    """13종 ETF 배치 다운로드 (모두 2010년 초 이전 상장 → 12년 전체 생존자 편향 0%)."""
     closed, today_us = is_us_closed()
     raw = yf.download(
-        tickers=ALL_FETCH_ASSETS,
+        tickers=ALL_EXEC_COLS,
         period=period,
         auto_adjust=True,
         threads=True,
@@ -94,97 +94,111 @@ def fetch_close_panel(period: str = "12y") -> pd.DataFrame:
     master_idx = close_df["SPY"].replace(0, np.nan).dropna().index
     close_df = close_df.reindex(master_idx).replace(0, np.nan)
 
-    # 벤치마크 7종은 모두 2007년 이전 상장 → 결측 보정 안전
-    for b in BENCH_ASSETS:
-        if b not in close_df.columns or close_df[b].dropna().empty:
-            raise RuntimeError(f"Missing benchmark: {b}")
-    close_df[BENCH_ASSETS] = close_df[BENCH_ASSETS].ffill().bfill()
+    for sym in ALL_EXEC_COLS:
+        if sym not in close_df.columns or close_df[sym].dropna().empty:
+            raise RuntimeError(f"Missing required ETF data: {sym}")
 
-    # 섹터 ETF는 인과적 ffill(최대 2일)만 허용, 상장 전 NaN은 절대 채우지 않음
-    for s in SECTOR_ASSETS:
-        if s not in close_df.columns:
-            close_df[s] = np.nan
-        else:
-            close_df[s] = close_df[s].ffill(limit=2)
-
-    return close_df[ALL_FETCH_ASSETS].copy()
+    return close_df[ALL_EXEC_COLS].ffill().bfill().copy()
 
 
-def calc_submodel_weights_at(
-    px_df: pd.DataFrame,
-    ret_df: pd.DataFrame,
-    idx_i: int,
-    lbs: tuple[int, ...],
-    top_k: int,
-    use_abs_mom: bool = True,
-    weight_mode: str = "inv_vol",
-) -> tuple[dict[str, float], list[str]]:
-    """시점 idx_i 이하 데이터만으로 단일 섹터 모멘텀 모델 비중 계산."""
-    w = {c: 0.0 for c in ALL_SECTOR_COLS}
-    if idx_i < max(lbs):
-        w[SAFE_ASSET] = 1.0
-        return w, []
+def calc_taa_base_weights_at(px_base: pd.DataFrame, idx_i: int) -> tuple[dict[str, float], dict[str, int]]:
+    """시점 idx_i 이하 기초 1x ETF 가격만으로 기존 TAA v2.2(Ensemble_All6) 비중 산출."""
+    px_h = px_base.iloc[: idx_i + 1]
+    cand_ws = []
+    pick_counts = {s: 0 for s in BASE_RISK_ASSETS}
 
-    shy_p0 = float(px_df[SAFE_ASSET].iloc[idx_i])
-    shy_mom = float(np.mean([shy_p0 / float(px_df[SAFE_ASSET].iloc[idx_i - lb]) - 1.0 for lb in lbs]))
+    for lbs, top_k in SUB_CANDIDATES.values():
+        mom = {
+            sym: float(np.mean([px_h[sym].iloc[-1] / px_h[sym].iloc[-1 - lb] - 1.0 for lb in lbs]))
+            for sym in BASE_COLS
+        }
+        ranked = sorted(BASE_RISK_ASSETS, key=lambda x: mom[x], reverse=True)[:top_k]
+        passed = [s for s in ranked if mom[s] > mom[SAFE_ASSET]]
+        for s in passed:
+            pick_counts[s] += 1
 
-    mom_scores: dict[str, float] = {}
-    vol60_map: dict[str, float] = {}
-    r_win = ret_df.iloc[idx_i - 59 : idx_i + 1]
-
-    for sym in SECTOR_ASSETS:
-        p_now = px_df[sym].iloc[idx_i]
-        if not (pd.notna(p_now) and float(p_now) > 0):
-            continue
-        p_lags = [px_df[sym].iloc[idx_i - lb] for lb in lbs]
-        if any(not (pd.notna(pl) and float(pl) > 0) for pl in p_lags):
-            continue
-        r_s = r_win[sym].dropna()
-        if len(r_s) < 40:
-            continue
-        v = float(r_s.std(ddof=1))
-        if not np.isfinite(v) or v <= 1e-5:
-            continue
-        mom_scores[sym] = float(np.mean([float(p_now) / float(pl) - 1.0 for pl in p_lags]))
-        vol60_map[sym] = max(v, 0.003)
-
-    if not mom_scores:
-        w[SAFE_ASSET] = 1.0
-        return w, []
-
-    ranked = sorted(mom_scores.keys(), key=lambda x: mom_scores[x], reverse=True)[:top_k]
-    passed = [s for s in ranked if (not use_abs_mom or mom_scores[s] > shy_mom)]
-
-    w[SAFE_ASSET] = (top_k - len(passed)) / top_k
-    if passed:
-        risk_budget = len(passed) / top_k
-        if weight_mode == "inv_vol":
-            inv_v = {s: 1.0 / vol60_map[s] for s in passed}
-            tot = sum(inv_v.values())
+        w = {s: 0.0 for s in BASE_COLS}
+        w[SAFE_ASSET] = (top_k - len(passed)) / top_k
+        if passed:
+            vols = px_h[passed].pct_change(fill_method=None).iloc[-60:].std().replace(0, np.nan).fillna(0.01)
+            inv_v = 1.0 / vols
+            rb = len(passed) / top_k
             for s in passed:
-                w[s] = float(risk_budget * inv_v[s] / tot)
+                w[s] = float(rb * inv_v[s] / inv_v.sum())
+        cand_ws.append(w)
+
+    avg_w = {s: float(np.mean([cw[s] for cw in cand_ws])) for s in BASE_COLS}
+    tot = sum(avg_w.values())
+    if tot > 0:
+        avg_w = {k: v / tot for k, v in avg_w.items()}
+    return avg_w, pick_counts
+
+
+def map_base_to_exec_weights(base_w: dict[str, float], mode: str) -> dict[str, float]:
+    """기초 1x 비중을 실제 체결 ETF(1x / 2x / 3x) 비중으로 결정론적 치환."""
+    out = {c: 0.0 for c in ALL_EXEC_COLS}
+
+    for sym, wt in base_w.items():
+        if wt <= 0.0:
+            continue
+        if mode == "base_1x":
+            out[sym] += wt
+        elif mode == "eq_15x":
+            if sym == "SPY":
+                out["SPY"] += wt * 0.5
+                out["SSO"] += wt * 0.5
+            elif sym == "QQQ":
+                out["QQQ"] += wt * 0.5
+                out["QLD"] += wt * 0.5
+            else:
+                out[sym] += wt
+        elif mode == "eq_2x":
+            if sym == "SPY":
+                out["SSO"] += wt
+            elif sym == "QQQ":
+                out["QLD"] += wt
+            else:
+                out[sym] += wt
+        elif mode == "multi_2x":
+            swap = {"SPY": "SSO", "QQQ": "QLD", "GLD": "UGL", "TLT": "UBT"}
+            out[swap.get(sym, sym)] += wt
+        elif mode == "multi_15x":
+            swap = {"SPY": "SSO", "QQQ": "QLD", "GLD": "UGL", "TLT": "UBT"}
+            if sym in swap:
+                out[sym] += wt * 0.5
+                out[swap[sym]] += wt * 0.5
+            else:
+                out[sym] += wt
+        elif mode == "eq_3x":
+            if sym == "SPY":
+                out["UPRO"] += wt
+            elif sym == "QQQ":
+                out["TQQQ"] += wt
+            else:
+                out[sym] += wt
         else:
-            eq = risk_budget / len(passed)
-            for s in passed:
-                w[s] = float(eq)
+            out[sym] += wt
 
-    return w, passed
+    tot = sum(out.values())
+    if tot > 0:
+        out = {k: v / tot for k, v in out.items()}
+    return out
 
 
-def run_sector_engine(
+def calc_effective_leverage(w_map: dict[str, float]) -> float:
+    return float(sum(wt * ETF_META[sym][1] for sym, wt in w_map.items()))
+
+
+def run_smart_lev_engine(
     close_df: pd.DataFrame,
-    cand_keys: list[str] | None = None,
-    use_abs_mom: bool = True,
-    weight_mode: str = "inv_vol",
+    mode: str = "eq_2x",
     band_threshold: float = BAND_THRESHOLD,
     cost_bps: float = COST_BPS,
 ) -> dict:
-    keys = cand_keys or list(SUB_CANDIDATES.keys())
-    px = close_df[ALL_SECTOR_COLS]
-    ret_df = px.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
-
-    idx = px.index
+    px_base = close_df[BASE_COLS]
+    idx = close_df.index
     n = len(idx)
+
     rebal_indices = [
         i for i in range(WARMUP_DAYS, n - 2)
         if idx[i].month != idx[i + 1].month
@@ -196,40 +210,33 @@ def run_sector_engine(
     rebal_records: list[dict] = []
 
     for i in rebal_indices:
-        sub_ws = []
-        for k in keys:
-            lbs, tk = SUB_CANDIDATES[k]
-            sw, _ = calc_submodel_weights_at(
-                px, ret_df, i, lbs, tk, use_abs_mom=use_abs_mom, weight_mode=weight_mode,
-            )
-            sub_ws.append(sw)
-        avg_w = {c: float(np.mean([sw[c] for sw in sub_ws])) for c in ALL_SECTOR_COLS}
-        tot = sum(avg_w.values())
-        if tot > 0:
-            avg_w = {c: v / tot for c, v in avg_w.items()}
-        exec_map[i + 1] = avg_w
+        base_w, _ = calc_taa_base_weights_at(px_base, i)
+        mapped_w = map_base_to_exec_weights(base_w, mode=mode)
+        exec_map[i + 1] = mapped_w
         rebal_records.append({
             "sig_idx": i,
             "exec_idx": i + 1,
             "sig_date": idx[i].strftime("%Y-%m-%d"),
             "exec_date": idx[i + 1].strftime("%Y-%m-%d"),
-            "weights": dict(avg_w),
-            "risk_pct": (1.0 - avg_w.get(SAFE_ASSET, 0.0)) * 100.0,
+            "base_weights": dict(base_w),
+            "weights": dict(mapped_w),
+            "eff_lev": calc_effective_leverage(mapped_w),
         })
 
-    ret_mat = ret_df.fillna(0.0).values.astype(float)
+    ret_mat = close_df[ALL_EXEC_COLS].pct_change(fill_method=None).fillna(0.0).values.astype(float)
+    lev_vec = np.array([ETF_META[c][1] for c in ALL_EXEC_COLS], dtype=float)
+
     net_rets = np.zeros(n, dtype=float)
     one_way_to = np.zeros(n, dtype=float)
-    risk_exp = np.zeros(n, dtype=float)
+    eff_lev_arr = np.ones(n, dtype=float)
 
-    w = np.zeros(len(ALL_SECTOR_COLS), dtype=float)
-    safe_i = ALL_SECTOR_COLS.index(SAFE_ASSET)
-    w[safe_i] = 1.0
+    w = np.zeros(len(ALL_EXEC_COLS), dtype=float)
+    w[ALL_EXEC_COLS.index(SAFE_ASSET)] = 1.0
 
     for t in range(1, n):
         r_t = ret_mat[t]
         gross_r = float(np.dot(w, r_t))
-        risk_exp[t] = 1.0 - float(w[safe_i])
+        eff_lev_arr[t] = float(np.dot(w, lev_vec))
 
         w_after = w * (1.0 + r_t)
         denom = w_after.sum()
@@ -238,7 +245,7 @@ def run_sector_engine(
 
         cost = 0.0
         if t in exec_map:
-            target = np.array([exec_map[t][c] for c in ALL_SECTOR_COLS], dtype=float)
+            target = np.array([exec_map[t][c] for c in ALL_EXEC_COLS], dtype=float)
             if band_threshold > 0:
                 diff = np.abs(target - w)
                 if np.all(diff < band_threshold):
@@ -262,131 +269,33 @@ def run_sector_engine(
 
         net_rets[t] = gross_r - cost
 
-    # 실시간 최신 종가 프리뷰 & 6개 서브 모델별 선택 현황
+    # 실시간 최신 종가 프리뷰
     last_i = n - 1
-    live_sub_ws = {}
-    live_pick_counts = {s: 0 for s in SECTOR_ASSETS}
-    for k in keys:
-        lbs, tk = SUB_CANDIDATES[k]
-        sw, passed = calc_submodel_weights_at(
-            px, ret_df, last_i, lbs, tk, use_abs_mom=use_abs_mom, weight_mode=weight_mode,
-        )
-        live_sub_ws[k] = sw
-        for s in passed:
-            live_pick_counts[s] += 1
-
-    live_weights = {c: float(np.mean([live_sub_ws[k][c] for k in keys])) for c in ALL_SECTOR_COLS}
-    tot_l = sum(live_weights.values())
-    if tot_l > 0:
-        live_weights = {c: v / tot_l for c, v in live_weights.items()}
-
-    # 현재 기준 보유 비중 (실계좌 미연동 시 직전 월말 확정 비중이 drift된 결과)
-    cur_drift_weights = {c: float(w[j]) for j, c in enumerate(ALL_SECTOR_COLS)}
+    live_base_w, live_picks = calc_taa_base_weights_at(px_base, last_i)
+    live_weights = map_base_to_exec_weights(live_base_w, mode=mode)
+    cur_drift_weights = {c: float(w[j]) for j, c in enumerate(ALL_EXEC_COLS)}
 
     return {
         "net_r": pd.Series(net_rets, index=idx),
         "one_way_to": pd.Series(one_way_to, index=idx),
-        "risk_exp": pd.Series(risk_exp, index=idx),
+        "eff_lev": pd.Series(eff_lev_arr, index=idx),
         "exec_map": exec_map,
         "rebal_records": rebal_records,
         "oos_start": rebal_indices[0] + 1,
+        "live_base_weights": live_base_w,
         "live_weights": live_weights,
-        "live_sub_ws": live_sub_ws,
-        "live_pick_counts": live_pick_counts,
+        "live_pick_counts": live_picks,
+        "live_eff_lev": calc_effective_leverage(live_weights),
         "cur_drift_weights": cur_drift_weights,
     }
 
 
-def compute_taa_v22_reference(close_df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
-    cols = TAA_RISK_ASSETS + [SAFE_ASSET]
-    px = close_df[cols]
-    daily_ret = px.pct_change(fill_method=None).fillna(0.0)
-    rebal_indices = [
-        i for i in range(WARMUP_DAYS, len(px) - 2)
-        if px.index[i].month != px.index[i + 1].month
-    ]
-    exec_map = {}
-    for i in rebal_indices:
-        px_h = px.iloc[: i + 1]
-        cand_ws = []
-        for lbs, top_k in SUB_CANDIDATES.values():
-            mom = {
-                sym: float(np.mean([px_h[sym].iloc[-1] / px_h[sym].iloc[-1 - lb] - 1.0 for lb in lbs]))
-                for sym in cols
-            }
-            ranked = sorted(TAA_RISK_ASSETS, key=lambda x: mom[x], reverse=True)[:top_k]
-            passed = [s for s in ranked if mom[s] > mom[SAFE_ASSET]]
-            w = {s: 0.0 for s in cols}
-            w[SAFE_ASSET] = (top_k - len(passed)) / top_k
-            if passed:
-                vols = px_h[passed].pct_change(fill_method=None).iloc[-60:].std().replace(0, np.nan).fillna(0.01)
-                inv_v = 1.0 / vols
-                rb = len(passed) / top_k
-                for s in passed:
-                    w[s] = float(rb * inv_v[s] / inv_v.sum())
-            cand_ws.append(w)
-        avg_w = {s: float(np.mean([cw[s] for cw in cand_ws])) for s in cols}
-        tot = sum(avg_w.values())
-        exec_map[i + 1] = {k: v / tot for k, v in avg_w.items()} if tot > 0 else avg_w
-
-    n = len(daily_ret)
-    ret_mat = daily_ret[cols].values
-    net_rets = np.zeros(n, dtype=float)
-    one_way_to = np.zeros(n, dtype=float)
-    w = np.zeros(len(cols), dtype=float)
-    w[cols.index(SAFE_ASSET)] = 1.0
-
-    for t in range(1, n):
-        r_t = ret_mat[t]
-        gross_r = float(np.dot(w, r_t))
-        w_after = w * (1.0 + r_t)
-        if w_after.sum() > 0:
-            w = w_after / w_after.sum()
-        cost = 0.0
-        if t in exec_map:
-            target = np.array([exec_map[t][c] for c in cols], dtype=float)
-            diff = np.abs(target - w)
-            if np.all(diff < 0.05):
-                eff_target = w.copy()
-            else:
-                moved = diff >= 0.05
-                eff_target = w.copy()
-                avail = 1.0 - float(w[~moved].sum())
-                m_sum = float(target[moved].sum())
-                if m_sum > 0.0 and avail >= 0.0:
-                    eff_target[moved] = target[moved] * (avail / m_sum)
-                else:
-                    eff_target = target.copy()
-            traded = float(np.abs(eff_target - w).sum())
-            cost = traded * (10.0 / 10000.0)
-            one_way_to[t] = traded / 2.0
-            w = eff_target
-        net_rets[t] = gross_r - cost
-
-    return pd.Series(net_rets, index=px.index), pd.Series(one_way_to, index=px.index)
-
-
-def combine_monthly(r_a: pd.Series, r_b: pd.Series, w_a: float, w_b: float) -> pd.Series:
-    idx = r_a.index
-    out = np.zeros(len(idx), dtype=float)
-    wa, wb = w_a, w_b
-    for t in range(len(idx)):
-        ra, rb = float(r_a.iloc[t]), float(r_b.iloc[t])
-        out[t] = wa * ra + wb * rb
-        na, nb = wa * (1.0 + ra), wb * (1.0 + rb)
-        if na + nb > 0:
-            wa, wb = na / (na + nb), nb / (na + nb)
-        if t + 1 < len(idx) and idx[t].month != idx[t + 1].month:
-            wa, wb = w_a, w_b
-    return pd.Series(out, index=idx)
-
-
-def verify_no_lookahead(close_df: pd.DataFrame, full_res: dict, cutoff: int = LOOKAHEAD_CUTOFF) -> dict:
+def verify_no_lookahead(close_df: pd.DataFrame, full_res: dict, mode: str = "eq_2x", cutoff: int = LOOKAHEAD_CUTOFF) -> dict:
     if len(close_df) <= WARMUP_DAYS + cutoff + 40:
         return {"passed": False, "detail": "데이터 부족"}
 
     close_trunc = close_df.iloc[:-cutoff].copy()
-    trunc_res = run_sector_engine(close_trunc)
+    trunc_res = run_smart_lev_engine(close_trunc, mode=mode)
 
     check_end = len(close_trunc) - 2
     max_w_diff = 0.0
@@ -427,13 +336,20 @@ def check_outliers(close_df: pd.DataFrame, syms: list[str], z_thresh: float = 4.
     return {"clean": len(hits) == 0, "count": len(hits), "hits": hits[:4]}
 
 
+def calc_kelly_leverage(strat_r: pd.Series, rf_r: pd.Series) -> tuple[float, float]:
+    ex = (strat_r - rf_r).dropna()
+    if len(ex) < 20 or float(ex.var(ddof=1)) <= 1e-12:
+        return 0.0, 0.0
+    full_k = float(ex.mean() / ex.var(ddof=1))
+    return full_k, full_k * 0.5
+
+
 def calc_mdd_duration(eq: pd.Series) -> tuple[int, int]:
     if len(eq) == 0:
         return 0, 0
     hwm = eq.cummax().values
     vals = eq.values
-    max_dur = 0
-    cur_dur = 0
+    max_dur, cur_dur = 0, 0
     for val, peak in zip(vals, hwm):
         if val >= peak - 1e-12:
             cur_dur = 0
@@ -444,7 +360,7 @@ def calc_mdd_duration(eq: pd.Series) -> tuple[int, int]:
     return int(max_dur), int(cur_dur)
 
 
-def calc_metrics(r: pd.Series, to: pd.Series | None = None, exp: pd.Series | None = None) -> dict:
+def calc_metrics(r: pd.Series, to: pd.Series | None = None, lev: pd.Series | None = None, fixed_lev: float = 1.0) -> dict:
     eq = (1.0 + r).cumprod()
     years = len(r) / 252.0
     cagr = float(eq.iloc[-1] ** (1.0 / years) - 1.0) if (years > 0 and eq.iloc[-1] > 0) else 0.0
@@ -456,7 +372,7 @@ def calc_metrics(r: pd.Series, to: pd.Series | None = None, exp: pd.Series | Non
     m_ret = (1.0 + r).resample("ME").prod() - 1.0
     win_rate = float((m_ret > 0).mean()) if len(m_ret) else 0.0
     ann_to = float(to.sum() / years * 100.0) if (to is not None and years > 0) else 0.0
-    avg_exp = float(exp.mean() * 100.0) if (exp is not None and len(exp) > 0) else 100.0
+    avg_lev = float(lev.mean()) if (lev is not None and len(lev) > 0) else fixed_lev
 
     return {
         "cagr": cagr * 100.0,
@@ -469,7 +385,7 @@ def calc_metrics(r: pd.Series, to: pd.Series | None = None, exp: pd.Series | Non
         "calmar": calmar,
         "win_rate": win_rate * 100.0,
         "ann_to": ann_to,
-        "avg_exp": avg_exp,
+        "avg_lev": avg_lev,
         "equity": eq,
     }
 
@@ -497,7 +413,7 @@ def update_signal_log(
     now_str: str,
 ) -> tuple[pd.DataFrame, dict]:
     cols = [
-        "signal_date", "model", "risk_pct", "target_weights", "entry_date", "eval_date",
+        "signal_date", "model", "eff_lev", "target_weights", "entry_date", "eval_date",
         "port_ret_pct", "spy_ret_pct", "qqq_ret_pct", "excess_spy_pct", "status", "logged_at_kst",
     ]
     if log_path.exists():
@@ -514,7 +430,7 @@ def update_signal_log(
         new_row = {
             "signal_date": sig_date,
             "model": PRIMARY_MODEL_NAME,
-            "risk_pct": f"{last_rebal['risk_pct']:.0f}%",
+            "eff_lev": f"{last_rebal['eff_lev']:.2f}x",
             "target_weights": weights_to_str(last_rebal["weights"]),
             "entry_date": "",
             "eval_date": "",
@@ -595,7 +511,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Quant Sector v1.0 — 미국 11개 공식 섹터 ETF 로테이션 (3호 공격형)</title>
+<title>Quant Leverage v1.0 — 고샤프 스마트 레버리지 (TAA v2.2 + SSO/QLD)</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>
   :root { color-scheme: dark; }
@@ -631,9 +547,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .panel { background: #191919; border: 1px solid #2c2c2c; border-radius: 8px; padding: 6px 8px; }
   .badge { display: inline-block; padding: 1.5px 7px; border-radius: 999px; font-size: 9.5px; font-weight: 700; background: #2a1d11; color: #ffa657; border: 1px solid #593b1a; }
   .w-row { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 10.2px; }
-  .w-name { width: 145px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .w-name { width: 165px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .w-bar-bg { flex: 1; height: 6px; background: #262626; border-radius: 4px; overflow: hidden; }
-  .w-bar { height: 100%; background: #ffa657; border-radius: 4px; }
+  .w-bar { height: 100%; background: #58a6ff; border-radius: 4px; }
+  .w-bar.lev { background: #ffa657; }
   .w-bar.safe { background: #e3b341; }
   .w-val { width: 42px; text-align: right; font-family: ui-monospace, Menlo, monospace; font-weight: 700; }
   table { width: 100%; border-collapse: collapse; font-size: 9.8px; }
@@ -655,7 +572,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <body>
 <div class="card">
   <div class="head">
-    <h2>Quant Sector v1.0 — 미국 11개 공식 섹터 ETF 공격형 로테이션 (Ensemble_All6 · 60d InvVol · ±5%p 밴드 · 10bps)</h2>
+    <h2>Quant Leverage v1.0 — 고샤프 스마트 레버리지 (TAA v2.2 시그널 100% 유지 · SPY→SSO / QQQ→QLD 실주가 · 10bps)</h2>
     <div class="meta">OOS: __OOS_PERIOD__ | 직전 월말 확정: __REBAL_DATE__ | 기준 종가: __LIVE_DATE__ | Updated: __NOW_STR__</div>
   </div>
 
@@ -663,19 +580,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="diag-bar">__DIAG_BADGES__</div>
     <div class="tabs">
       <button class="tab-btn active" onclick="switchTab('tab-live', this)">1. 실전 요약 · 비중 · 봉인 로그</button>
-      <button class="tab-btn" onclick="switchTab('tab-scan', this)">2. 11개 섹터 모멘텀 스캐너</button>
-      <button class="tab-btn" onclick="switchTab('tab-val', this)">3. Ablation · TAA 합산 · 연도별</button>
+      <button class="tab-btn" onclick="switchTab('tab-map', this)">2. TAA 시그널 · 2x 치환 매핑</button>
+      <button class="tab-btn" onclick="switchTab('tab-val', this)">3. 켈리 진단 · 3x 경고 · 연도별</button>
     </div>
   </div>
 
   <!-- TAB 1 -->
   <div id="tab-live" class="tab-pane active">
-    <div class="section-title" style="margin-top:2px;">1. 외표본(OOS) 성과 비교 — 생존자 편향 0% (미국 공식 11개 섹터 SPDR ETF)</div>
+    <div class="section-title" style="margin-top:2px;">1. 외표본(OOS) 성과 비교 — 실제 2배 ETF 주가(보수·차입금리·변동성 끌림 포함 · 생존자 편향 0%)</div>
     <table>
       <thead>
         <tr>
           <th>전략 구분</th><th>연복리(CAGR)</th><th>순샤프</th><th>최대낙폭(MDD)</th>
-          <th>MDD 최대기간</th><th>칼마</th><th>월간 승률</th><th>평균 주식노출</th><th>연 회전율</th>
+          <th>MDD 최대기간</th><th>칼마</th><th>연 변동성</th><th>평균 실효배수</th><th>연 회전율</th>
         </tr>
       </thead>
       <tbody>__PERF_ROWS__</tbody>
@@ -686,20 +603,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="grid-2" style="margin-top: 6px;">
       <div class="panel">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-          <span style="font-size:11px; font-weight:700;">2. 실시간 목표 비중 미리보기 (오늘 월말 가정)</span>
+          <span style="font-size:11px; font-weight:700;">2. 실시간 목표 비중 미리보기 (SmartLev Eq2x)</span>
           <span class="badge">__REGIME_BADGE__</span>
         </div>
         __WEIGHT_BARS__
-        <div class="sub-note">* 6개 서브 모델(Fast·Bal·Slow × Top2·Top3)의 평균 비중이며, <b>SHY보다 약한 섹터 슬롯은 자동 현금 대피</b>됩니다.</div>
+        <div class="sub-note">* <b>주황색 바</b>가 2배 ETF(`SSO`/`QLD`), <b>노란색 바</b>가 안전자산(`SHY`)입니다. 하락장 `SHY` 대피 구간에는 레버리지가 자동 `1.0x`로 축소됩니다.</div>
       </div>
 
       <div class="panel">
-        <div style="font-size:11px; font-weight:700; margin-bottom:4px;">3. 6개월 실시간 봉인 검증 현황 &amp; 6개 서브 모델 합의</div>
+        <div style="font-size:11px; font-weight:700; margin-bottom:4px;">3. 6개월 실시간 봉인 검증 &amp; 켈리·배수 안전선</div>
         <table>
           <thead><tr><th>항목</th><th>현재 수치</th><th>기준 · 해석</th></tr></thead>
           <tbody>__SUB_ROWS__</tbody>
         </table>
-        <div class="sub-note">* <b>생존자 편향 0%:</b> 상장폐지·편입 착시가 없는 S&amp;P 500 공식 11개 섹터 ETF로만 구성했습니다(XLRE 2016~, XLC 2019~ 인과 편입).</div>
+        <div class="sub-note">* <b>신규 파라미터 0개:</b> 기존 TAA v2.2 시그널을 그대로 쓰고 미국 주식 슬롯만 실제 `SSO`/`QLD`로 실행합니다(국내 ISA 불가 · 해외직투 전용).</div>
       </div>
     </div>
 
@@ -707,7 +624,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <table>
       <thead>
         <tr>
-          <th>시그널일</th><th>모델</th><th>주식노출</th><th>봉인 목표 비중</th><th>진입일</th><th>평가일</th>
+          <th>시그널일</th><th>모델</th><th>실효배수</th><th>봉인 목표 비중</th><th>진입일</th><th>평가일</th>
           <th>모델</th><th>SPY</th><th>QQQ</th><th>vs SPY</th><th>상태</th>
         </tr>
       </thead>
@@ -716,44 +633,52 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 
   <!-- TAB 2 -->
-  <div id="tab-scan" class="tab-pane">
-    <div class="section-title" style="margin-top:2px;">미국 11개 공식 섹터 ETF 모멘텀 랭킹 스캐너 (기준 종가: __LIVE_DATE__ · SHY 대비 절대모멘텀 판정 포함)</div>
+  <div id="tab-map" class="tab-pane">
+    <div class="section-title" style="margin-top:2px;">기초 1x 자산 모멘텀 시그널 → Smart Leverage 체결 티커 매핑표 (기준 종가: __LIVE_DATE__)</div>
     <table>
       <thead>
         <tr>
-          <th>순위</th><th>티커</th><th>섹터명</th><th>대표 성격</th><th>1M</th><th>3M</th>
-          <th>6M</th><th>12M</th><th>복합평균</th><th>vs SHY</th><th>60d 변동성</th><th>6모델 채택</th><th>목표비중</th>
+          <th>기초 자산</th><th>1M</th><th>3M</th><th>6M</th><th>12M</th><th>vs SHY</th>
+          <th>60d 변동성</th><th>6모델 채택</th><th>원형(1x) 비중</th><th>Eq2x 치환 티커</th><th>Multi2x 치환 티커</th>
         </tr>
       </thead>
-      <tbody>__SCAN_ROWS__</tbody>
+      <tbody>__MAP_ROWS__</tbody>
     </table>
     <div class="sub-note">__SHY_BENCH_NOTE__</div>
+
+    <div class="panel" style="margin-top: 8px;">
+      <div style="font-size:11px; font-weight:700; margin-bottom:4px;">오늘 기준 모드별 실시간 포트폴리오 비교</div>
+      <table>
+        <thead><tr><th>레버리지 모드</th><th>현재 실효배수</th><th>목표 포트폴리오 비중</th></tr></thead>
+        <tbody>__MODE_PREVIEW_ROWS__</tbody>
+      </table>
+    </div>
   </div>
 
   <!-- TAB 3 -->
   <div id="tab-val" class="tab-pane">
     <div class="grid-2" style="margin-top: 2px;">
       <div class="panel">
-        <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">A. 1호(TAA v2.2) + 3호(Sector v1.0) 합산 시너지 진단</div>
+        <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">A. 켈리(Kelly) 안전선 · 변동성 체급 진단</div>
         <table>
           <thead><tr><th>진단 항목</th><th>측정 수치</th><th>해석</th></tr></thead>
-          <tbody>__SYNERGY_ROWS__</tbody>
+          <tbody>__KELLY_ROWS__</tbody>
         </table>
       </div>
 
       <div class="panel">
-        <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">B. 레이어 제거(Ablation) · 집중도 · 비용 스트레스</div>
+        <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">B. 레버리지 단계별 비교 (1x → 1.5x → 2x → 3x 경고 · 비용 스트레스)</div>
         <table>
-          <thead><tr><th>변형 조건</th><th>CAGR</th><th>순샤프</th><th>MDD</th><th>MDD 기간</th><th>연 회전율</th></tr></thead>
+          <thead><tr><th>변형 조건</th><th>CAGR</th><th>순샤프</th><th>MDD</th><th>평균배수</th><th>연 회전율</th></tr></thead>
           <tbody>__ABLATION_ROWS__</tbody>
         </table>
       </div>
     </div>
 
     <div class="panel" style="margin-top: 8px;">
-      <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">C. 연도별 OOS 수익률 비교 (2022년 섹터 방어력 vs 강세장 돌파력 확인)</div>
+      <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">C. 연도별 OOS 수익률 비교 (스마트 레버리지 vs 단순 2배 존버 vs 벤치마크)</div>
       <table>
-        <thead><tr><th>연도</th><th>Sector Ens6 (주력)</th><th>Sector Top2 (공격)</th><th>절대모멘텀 OFF</th><th>TAA v2.2 (1호)</th><th>SPY</th><th>QQQ</th></tr></thead>
+        <thead><tr><th>연도</th><th>SmartLev Eq2x</th><th>Multi 2x</th><th>TAA 1x (원형)</th><th>SSO 2x 존버</th><th>SPY</th><th>QQQ</th></tr></thead>
         <tbody>__YEARLY_ROWS__</tbody>
       </table>
       <div class="sub-note">__CONSISTENCY_NOTE__</div>
@@ -768,11 +693,12 @@ window._eqChart = new Chart(document.getElementById('eqChart'), {
   data: {
     labels: chartData.labels,
     datasets: [
-      { label: 'Sector v1.0 (Ens6 · 주력)', data: chartData.sec, borderColor: '#ffa657', borderWidth: 2.2, pointRadius: 0 },
-      { label: 'Sector Top2 집중 (초공격)', data: chartData.top2, borderColor: '#ff7b72', borderWidth: 1.4, borderDash: [3, 2], pointRadius: 0 },
-      { label: '절대모멘텀 OFF (상시 100%)', data: chartData.noabs, borderColor: '#d2a8ff', borderWidth: 1.3, pointRadius: 0 },
-      { label: '합산 (TAA 50 + Sector 50)', data: chartData.b50, borderColor: '#3fb950', borderWidth: 1.9, pointRadius: 0 },
-      { label: 'QQQ 단순보유', data: chartData.qqq, borderColor: '#bc8cff', borderWidth: 1.2, borderDash: [4, 3], pointRadius: 0 },
+      { label: 'SmartLev Eq2x (주력 · SSO/QLD)', data: chartData.eq2, borderColor: '#ffa657', borderWidth: 2.2, pointRadius: 0 },
+      { label: 'Multi 2x (+UGL/UBT)', data: chartData.m2, borderColor: '#3fb950', borderWidth: 1.8, pointRadius: 0 },
+      { label: 'SmartLev 1.5x (완만)', data: chartData.eq15, borderColor: '#d2a8ff', borderWidth: 1.3, pointRadius: 0 },
+      { label: 'SSO 2x 단순보유', data: chartData.sso, borderColor: '#ff7b72', borderWidth: 1.2, borderDash: [3, 2], pointRadius: 0 },
+      { label: 'TAA v2.2 (1x 원형)', data: chartData.base, borderColor: '#58a6ff', borderWidth: 1.3, pointRadius: 0 },
+      { label: 'QQQ 단순보유', data: chartData.qqq, borderColor: '#bc8cff', borderWidth: 1.1, borderDash: [4, 3], pointRadius: 0 },
       { label: 'SPY 단순보유', data: chartData.spy, borderColor: '#8b949e', borderWidth: 1.0, pointRadius: 0 }
     ]
   },
@@ -780,7 +706,7 @@ window._eqChart = new Chart(document.getElementById('eqChart'), {
     responsive: true, maintainAspectRatio: false,
     interaction: { mode: 'index', intersect: false },
     plugins: {
-      legend: { labels: { color: '#c9d1d9', font: { size: 9.0 }, boxWidth: 10, padding: 5 } },
+      legend: { labels: { color: '#c9d1d9', font: { size: 8.8 }, boxWidth: 10, padding: 5 } },
       tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}` } }
     },
     scales: {
@@ -809,102 +735,99 @@ def main() -> None:
     close_df = fetch_close_panel(period="12y")
     daily_ret = close_df.pct_change(fill_method=None).fillna(0.0)
 
-    # 1) 주력(Sector Ens6) & 변형군 실행
-    sec_res = run_sector_engine(close_df, use_abs_mom=True, weight_mode="inv_vol", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
-    sec_top2 = run_sector_engine(close_df, cand_keys=TOP2_ONLY_KEYS, use_abs_mom=True, weight_mode="inv_vol", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
-    sec_top3 = run_sector_engine(close_df, cand_keys=TOP3_ONLY_KEYS, use_abs_mom=True, weight_mode="inv_vol", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
-    sec_noabs = run_sector_engine(close_df, use_abs_mom=False, weight_mode="inv_vol", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
-    sec_top2_noabs = run_sector_engine(close_df, cand_keys=TOP2_ONLY_KEYS, use_abs_mom=False, weight_mode="inv_vol", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
-    sec_eq = run_sector_engine(close_df, use_abs_mom=True, weight_mode="equal", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
-    sec_noband = run_sector_engine(close_df, use_abs_mom=True, weight_mode="inv_vol", band_threshold=0.0, cost_bps=COST_BPS)
-    sec_cost20 = run_sector_engine(close_df, use_abs_mom=True, weight_mode="inv_vol", band_threshold=BAND_THRESHOLD, cost_bps=20.0)
+    # 1) 모든 레버리지 단계 백테스트 (실제 ETF 수정주가 반영)
+    res_base = run_smart_lev_engine(close_df, mode="base_1x", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
+    res_eq15 = run_smart_lev_engine(close_df, mode="eq_15x", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
+    res_eq2 = run_smart_lev_engine(close_df, mode="eq_2x", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
+    res_m15 = run_smart_lev_engine(close_df, mode="multi_15x", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
+    res_m2 = run_smart_lev_engine(close_df, mode="multi_2x", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
+    res_eq3 = run_smart_lev_engine(close_df, mode="eq_3x", band_threshold=BAND_THRESHOLD, cost_bps=COST_BPS)
+    res_eq2_c20 = run_smart_lev_engine(close_df, mode="eq_2x", band_threshold=BAND_THRESHOLD, cost_bps=20.0)
+    res_eq2_nb = run_smart_lev_engine(close_df, mode="eq_2x", band_threshold=0.0, cost_bps=COST_BPS)
 
-    taa_r, taa_to = compute_taa_v22_reference(close_df)
-
-    oos_s = sec_res["oos_start"]
+    oos_s = res_eq2["oos_start"]
     oos_slice = slice(oos_s, None)
 
-    sr_sec = sec_res["net_r"].iloc[oos_slice]
-    to_sec = sec_res["one_way_to"].iloc[oos_slice]
-    ex_sec = sec_res["risk_exp"].iloc[oos_slice]
+    r_base = res_base["net_r"].iloc[oos_slice]
+    r_eq15 = res_eq15["net_r"].iloc[oos_slice]
+    r_eq2 = res_eq2["net_r"].iloc[oos_slice]
+    r_m2 = res_m2["net_r"].iloc[oos_slice]
+    r_eq3 = res_eq3["net_r"].iloc[oos_slice]
+    r_shy = daily_ret[SAFE_ASSET].iloc[oos_slice]
+    r_spy = daily_ret["SPY"].iloc[oos_slice]
+    r_qqq = daily_ret["QQQ"].iloc[oos_slice]
+    r_sso = daily_ret["SSO"].iloc[oos_slice]
+    r_qld = daily_ret["QLD"].iloc[oos_slice]
 
-    sr_top2 = sec_top2["net_r"].iloc[oos_slice]
-    sr_noabs = sec_noabs["net_r"].iloc[oos_slice]
-    tr = taa_r.iloc[oos_slice]
-    tto = taa_to.iloc[oos_slice]
-    spy_r = daily_ret["SPY"].iloc[oos_slice]
-    qqq_r = daily_ret["QQQ"].iloc[oos_slice]
+    st_eq2 = calc_metrics(r_eq2, res_eq2["one_way_to"].iloc[oos_slice], res_eq2["eff_lev"].iloc[oos_slice])
+    st_m2 = calc_metrics(r_m2, res_m2["one_way_to"].iloc[oos_slice], res_m2["eff_lev"].iloc[oos_slice])
+    st_eq15 = calc_metrics(r_eq15, res_eq15["one_way_to"].iloc[oos_slice], res_eq15["eff_lev"].iloc[oos_slice])
+    st_base = calc_metrics(r_base, res_base["one_way_to"].iloc[oos_slice], res_base["eff_lev"].iloc[oos_slice])
+    st_sso = calc_metrics(r_sso, fixed_lev=2.0)
+    st_qld = calc_metrics(r_qld, fixed_lev=2.0)
+    st_qqq = calc_metrics(r_qqq, fixed_lev=1.0)
+    st_spy = calc_metrics(r_spy, fixed_lev=1.0)
 
-    b50_r = combine_monthly(tr, sr_sec, 0.50, 0.50)
-
-    st_sec = calc_metrics(sr_sec, to_sec, ex_sec)
-    st_top2 = calc_metrics(sr_top2, sec_top2["one_way_to"].iloc[oos_slice], sec_top2["risk_exp"].iloc[oos_slice])
-    st_noabs = calc_metrics(sr_noabs, sec_noabs["one_way_to"].iloc[oos_slice], sec_noabs["risk_exp"].iloc[oos_slice])
-    st_b50 = calc_metrics(b50_r, 0.50 * tto + 0.50 * to_sec, None)
-    st_taa = calc_metrics(tr, tto, None)
-    st_spy = calc_metrics(spy_r)
-    st_qqq = calc_metrics(qqq_r)
-
-    # 2) 무결성 진단
-    la = verify_no_lookahead(close_df, sec_res, cutoff=LOOKAHEAD_CUTOFF)
-    out_check = check_outliers(close_df, SECTOR_ASSETS + ["SPY", "QQQ"])
+    # 2) 무결성 & 켈리 진단
+    la = verify_no_lookahead(close_df, res_eq2, mode="eq_2x", cutoff=LOOKAHEAD_CUTOFF)
+    out_check = check_outliers(close_df, ["SPY", "QQQ", "EWY", "EFA", "GLD", "TLT", "SSO", "QLD"])
+    full_k, half_k = calc_kelly_leverage(r_base, r_shy)
+    _, half_k_6m = calc_kelly_leverage(r_base.iloc[-126:], r_shy.iloc[-126:])
+    half_k_6m_clamped = max(0.0, min(2.0, half_k_6m))
 
     # 3) 봉인 로그 갱신
     now_str = datetime.now(TZ_KR).strftime("%Y-%m-%d %H:%M KST")
     live_date = close_df.index[-1].strftime("%Y-%m-%d")
-    last_rebal = sec_res["rebal_records"][-1]
+    last_rebal = res_eq2["rebal_records"][-1]
     log_df, fwd = update_signal_log(Path("quant_factor_signals_log.csv"), close_df, last_rebal, now_str)
 
     # 4) 상단 진단 배지
     la_cls = "ok" if la["passed"] else "danger"
     out_cls = "ok" if out_check["clean"] else "warn"
-    out_txt = "섹터 4σ 이상치: 없음" if out_check["clean"] else f"4σ 이상치 {out_check['count']}건: {', '.join(out_check['hits'][:2])}"
+    out_txt = "4σ 이상치: 없음" if out_check["clean"] else f"4σ 이상치 {out_check['count']}건: {', '.join(out_check['hits'][:2])}"
     prog_cls = "ok" if fwd["closed_months"] >= VALIDATION_MONTHS else "blue"
+    kelly_ok = st_eq2["avg_lev"] <= max(1.0, half_k)
     diag_badges = "".join([
-        "<span class='pill ok'>생존자 편향: 0% (공식 11개 섹터 SPDR)</span>",
+        "<span class='pill ok'>생존자 편향: 0% (실제 2x ETF 주가)</span>",
         f"<span class='pill {la_cls}'>선행편향: {la['detail']}</span>",
+        f"<span class='pill {'ok' if kelly_ok else 'warn'}'>OOS Half-Kelly: {half_k:.2f}x (현재 평균 {st_eq2['avg_lev']:.2f}x)</span>",
         f"<span class='pill {prog_cls}'>6M 검증: {fwd['closed_months']}/{VALIDATION_MONTHS}개월 확정</span>",
         f"<span class='pill {out_cls}'>{out_txt}</span>",
     ])
 
     # 5) 성과 비교 표
     perf_list = [
-        ("Sector v1.0 (주력 · Ens6 · AbsMom · ±5%p)", st_sec, "hl"),
-        ("Sector Top2 집중 (공격형 · 3속도 Top2)", st_top2, ""),
-        ("Sector 절대모멘텀 OFF (상시 100% 업종순환)", st_noabs, ""),
-        ("합산 (TAA 50% + Sector v1.0 50%)", st_b50, "hl2"),
-        ("TAA v2.2 (1호 · 글로벌 ETF 모멘텀)", st_taa, ""),
-        ("QQQ 단순보유 (고성장 비교군)", st_qqq, ""),
-        ("SPY 단순보유 (기준 벤치마크)", st_spy, ""),
+        ("SmartLev Eq2x (주력 · SPY→SSO / QQQ→QLD)", st_eq2, "hl"),
+        ("SmartLev Multi 2x (+GLD→UGL / TLT→UBT)", st_m2, "hl2"),
+        ("SmartLev 1.5x (미국주식 1x·2x 반반)", st_eq15, ""),
+        ("TAA v2.2 (1호 원형 · 1.0x 무레버리지)", st_base, ""),
+        ("SSO 단순보유 (S&P 500 2배 존버)", st_sso, ""),
+        ("QQQ 단순보유 (나스닥 100 1x)", st_qqq, ""),
+        ("SPY 단순보유 (S&P 500 1x)", st_spy, ""),
     ]
     perf_rows = []
     for label, st, rc in perf_list:
         attr = f" class='{rc}'" if rc else ""
         sh_cls = "pos" if st["sharpe"] >= 1.0 else ("ok" if st["sharpe"] >= 0.85 else "warn")
-        exp_str = f"{st['avg_exp']:.1f}%" if "Sector" in label and "합산" not in label else "-"
         to_str = f"{st['ann_to']:.0f}%" if st["ann_to"] > 0 else "-"
         perf_rows.append(
             f"<tr{attr}><td><b>{label}</b></td><td>{st['cagr']:+.2f}%</td>"
             f"<td class='{sh_cls}'>{st['sharpe']:.2f}</td><td>{st['mdd']:.1f}%</td>"
             f"<td>{st['mdd_dur_days']}일 ({st['mdd_dur_mo']:.1f}m)</td><td>{st['calmar']:.2f}</td>"
-            f"<td>{st['win_rate']:.1f}%</td><td>{exp_str}</td><td>{to_str}</td></tr>"
+            f"<td>{st['vol']:.1f}%</td><td>{st['avg_lev']:.2f}x</td><td>{to_str}</td></tr>"
         )
 
-    # 6) 목표 비중 바
-    live_w = sec_res["live_weights"]
-    live_risk_pct = (1.0 - live_w.get(SAFE_ASSET, 0.0)) * 100.0
-    regime_badge = f"주식 섹터 {live_risk_pct:.0f}% / SHY {100.0 - live_risk_pct:.0f}%"
+    # 6) 실시간 목표 비중 바
+    live_w = res_eq2["live_weights"]
+    regime_badge = f"현재 실효배수 {res_eq2['live_eff_lev']:.2f}x (2x 비중 {(live_w['SSO'] + live_w['QLD']) * 100:.1f}%)"
     weight_bars = []
     for sym, w_val in sorted(live_w.items(), key=lambda x: (-x[1], x[0])):
         if w_val < 0.005:
             continue
         pct = w_val * 100.0
-        if sym == SAFE_ASSET:
-            lbl = "SHY · 단기국채(대피)"
-            bar_cls = "w-bar safe"
-        else:
-            lbl = f"{sym} · {SECTOR_META[sym][0]}"
-            bar_cls = "w-bar"
+        nm, mult = ETF_META[sym]
+        bar_cls = "w-bar safe" if sym == SAFE_ASSET else ("w-bar lev" if mult > 1.0 else "w-bar")
+        lbl = f"{sym} · {nm}"
         weight_bars.append(
             f"<div class='w-row'><span class='w-name'>{lbl}</span>"
             f"<div class='w-bar-bg'><div class='{bar_cls}' style='width:{min(100.0, pct):.1f}%'></div></div>"
@@ -912,10 +835,10 @@ def main() -> None:
         )
 
     # 7) 6개월 봉인 진행 현황 & 밴드 체크
-    drift_w = sec_res["cur_drift_weights"]
+    drift_w = res_eq2["cur_drift_weights"]
     band_hits = [
         f"{sym}({(live_w[sym] - drift_w[sym]) * 100.0:+.1f}%p)"
-        for sym in ALL_SECTOR_COLS
+        for sym in ALL_EXEC_COLS
         if abs(live_w[sym] - drift_w[sym]) >= BAND_THRESHOLD
     ]
     ex_cls = "pos" if fwd["excess_spy_pct"] >= 0 else "danger"
@@ -924,49 +847,56 @@ def main() -> None:
         f"<tr><td>실시간 누적 수익률</td><td class='ok'>{fwd['cum_port_pct']:+.2f}%</td><td>첫 봉인 진입일 이후 복리 누적</td></tr>",
         f"<tr><td>SPY / QQQ 동일기간</td><td>{fwd['cum_spy_pct']:+.2f}% / {fwd['cum_qqq_pct']:+.2f}%</td><td>초과(vs SPY): <span class='{ex_cls}'>{fwd['excess_spy_pct']:+.2f}%p</span></td></tr>",
         f"<tr><td>±5%p 밴드 이탈 ({len(band_hits)})</td><td class='warn'>{', '.join(band_hits[:3]) if band_hits else '없음 (유지)'}</td><td>직전 월말 이후 드리프트 대비</td></tr>",
-        f"<tr><td>Top2 초공격 프리뷰</td><td class='clip'>{weights_to_str(sec_top2['live_weights'])}</td><td>3속도 Top 2 단독 비중 참고</td></tr>",
+        f"<tr><td>6M Half-Kelly 경고등</td><td class='{'ok' if half_k_6m_clamped >= 1.0 else 'warn'}'>{half_k_6m_clamped:.2f}x</td><td>최근 6개월 원형 TAA 초과수익 기반 (참고용)</td></tr>",
     ])
 
-    # 8) Tab 2 — 11개 섹터 모멘텀 스캐너
-    px_s = close_df[ALL_SECTOR_COLS]
-    ret_s = px_s.pct_change(fill_method=None)
-    shy_r1 = float(px_s[SAFE_ASSET].iloc[-1] / px_s[SAFE_ASSET].iloc[-22] - 1.0) * 100.0
-    shy_r3 = float(px_s[SAFE_ASSET].iloc[-1] / px_s[SAFE_ASSET].iloc[-64] - 1.0) * 100.0
-    shy_r6 = float(px_s[SAFE_ASSET].iloc[-1] / px_s[SAFE_ASSET].iloc[-127] - 1.0) * 100.0
-    shy_r12 = float(px_s[SAFE_ASSET].iloc[-1] / px_s[SAFE_ASSET].iloc[-253] - 1.0) * 100.0
+    # 8) Tab 2 — TAA 기초 1x 시그널 → 치환 매핑표
+    px_b = close_df[BASE_COLS]
+    ret_b = px_b.pct_change(fill_method=None)
+    shy_r1 = float(px_b[SAFE_ASSET].iloc[-1] / px_b[SAFE_ASSET].iloc[-22] - 1.0) * 100.0
+    shy_r3 = float(px_b[SAFE_ASSET].iloc[-1] / px_b[SAFE_ASSET].iloc[-64] - 1.0) * 100.0
+    shy_r6 = float(px_b[SAFE_ASSET].iloc[-1] / px_b[SAFE_ASSET].iloc[-127] - 1.0) * 100.0
+    shy_r12 = float(px_b[SAFE_ASSET].iloc[-1] / px_b[SAFE_ASSET].iloc[-253] - 1.0) * 100.0
     shy_avg = (shy_r1 + shy_r3 + shy_r6 + shy_r12) / 4.0
 
-    scan_data = []
-    for sym in SECTOR_ASSETS:
-        p0 = float(px_s[sym].iloc[-1])
-        r1 = float(p0 / px_s[sym].iloc[-22] - 1.0) * 100.0
-        r3 = float(p0 / px_s[sym].iloc[-64] - 1.0) * 100.0
-        r6 = float(p0 / px_s[sym].iloc[-127] - 1.0) * 100.0
-        r12 = float(p0 / px_s[sym].iloc[-253] - 1.0) * 100.0
+    swap_eq2 = {"SPY": "SSO (2x)", "QQQ": "QLD (2x)"}
+    swap_m2 = {"SPY": "SSO (2x)", "QQQ": "QLD (2x)", "GLD": "UGL (2x)", "TLT": "UBT (2x)"}
+    map_rows = []
+    for sym in BASE_RISK_ASSETS:
+        p0 = float(px_b[sym].iloc[-1])
+        r1 = float(p0 / px_b[sym].iloc[-22] - 1.0) * 100.0
+        r3 = float(p0 / px_b[sym].iloc[-64] - 1.0) * 100.0
+        r6 = float(p0 / px_b[sym].iloc[-127] - 1.0) * 100.0
+        r12 = float(p0 / px_b[sym].iloc[-253] - 1.0) * 100.0
         avg_m = (r1 + r3 + r6 + r12) / 4.0
-        vol60 = float(ret_s[sym].iloc[-60:].std(ddof=1) * np.sqrt(252.0) * 100.0)
-        scan_data.append((avg_m, sym, r1, r3, r6, r12, vol60))
-    scan_data.sort(key=lambda x: -x[0])
-
-    scan_rows = []
-    for rank_i, (avg_m, sym, r1, r3, r6, r12, vol60) in enumerate(scan_data, start=1):
-        nm, desc = SECTOR_META[sym]
         vs_shy = avg_m - shy_avg
         vs_html = f"<span class='pos'>PASS ({vs_shy:+.1f}%)</span>" if vs_shy > 0 else f"<span class='danger'>FAIL ({vs_shy:+.1f}%)</span>"
-        picks = sec_res["live_pick_counts"].get(sym, 0)
-        tw = live_w.get(sym, 0.0) * 100.0
-        tw_html = f"<span class='org'>{tw:.1f}%</span>" if tw >= 0.5 else "-"
-        scan_rows.append(
-            f"<tr><td>{rank_i}</td><td><b>{sym}</b></td><td>{nm}</td><td>{desc}</td>"
-            f"<td>{r1:+.1f}%</td><td>{r3:+.1f}%</td><td>{r6:+.1f}%</td><td>{r12:+.1f}%</td>"
-            f"<td class='{'pos' if avg_m > 0 else 'danger'}'>{avg_m:+.1f}%</td><td>{vs_html}</td>"
-            f"<td>{vol60:.1f}%</td><td>{picks}/6</td><td>{tw_html}</td></tr>"
+        vol60 = float(ret_b[sym].iloc[-60:].std(ddof=1) * np.sqrt(252.0) * 100.0)
+        picks = res_eq2["live_pick_counts"].get(sym, 0)
+        bw = res_eq2["live_base_weights"].get(sym, 0.0) * 100.0
+        bw_html = f"<span class='org'>{bw:.1f}%</span>" if bw >= 0.5 else "-"
+        map_rows.append(
+            f"<tr><td><b>{sym}</b> · {ETF_META[sym][0]}</td><td>{r1:+.1f}%</td><td>{r3:+.1f}%</td>"
+            f"<td>{r6:+.1f}%</td><td>{r12:+.1f}%</td><td>{vs_html}</td><td>{vol60:.1f}%</td>"
+            f"<td>{picks}/6</td><td>{bw_html}</td><td class='{'org' if sym in swap_eq2 else ''}'>{swap_eq2.get(sym, sym + ' (1x)')}</td>"
+            f"<td class='{'pos' if sym in swap_m2 else ''}'>{swap_m2.get(sym, sym + ' (1x)')}</td></tr>"
         )
-    shy_bench_note = (
-        f"* 절대모멘텀 기준선 <b>SHY(단기국채)</b>: 1M {shy_r1:+.1f}% | 3M {shy_r3:+.1f}% | "
-        f"6M {shy_r6:+.1f}% | 12M {shy_r12:+.1f}% | 4구간 평균 <b>{shy_avg:+.1f}%</b>. "
-        f"6개 서브 모델(Fast·Bal·Slow × Top2·Top3) 중 채택된 횟수만큼 역변동성 비중이 배정됩니다."
+    shy_bw = res_eq2["live_base_weights"].get(SAFE_ASSET, 0.0) * 100.0
+    map_rows.append(
+        f"<tr class='hl'><td><b>SHY</b> · 단기국채(대피)</td><td>{shy_r1:+.1f}%</td><td>{shy_r3:+.1f}%</td>"
+        f"<td>{shy_r6:+.1f}%</td><td>{shy_r12:+.1f}%</td><td>기준선</td><td>-</td>"
+        f"<td>대피</td><td class='warn'>{shy_bw:.1f}%</td><td>SHY (1x 유지)</td><td>SHY (1x 유지)</td></tr>"
     )
+    shy_bench_note = (
+        f"* 절대모멘텀 기준선 <b>SHY</b> 4구간 평균 <b>{shy_avg:+.1f}%</b>. "
+        f"기초 자산이 하락해 SHY로 대피하면 자동으로 레버리지 ETF 비중이 0%가 되어 횡보·하락장 음의 복리를 차단합니다."
+    )
+    mode_preview_rows = "".join([
+        f"<tr><td><b>SmartLev Eq2x (주력)</b></td><td class='org'>{res_eq2['live_eff_lev']:.2f}x</td><td>{weights_to_str(res_eq2['live_weights'])}</td></tr>",
+        f"<tr><td>SmartLev Multi 2x (+금·채권 2x)</td><td class='pos'>{res_m2['live_eff_lev']:.2f}x</td><td>{weights_to_str(res_m2['live_weights'])}</td></tr>",
+        f"<tr><td>SmartLev 1.5x (미국주식 반반)</td><td>{res_eq15['live_eff_lev']:.2f}x</td><td>{weights_to_str(res_eq15['live_weights'])}</td></tr>",
+        f"<tr><td>TAA v2.2 (1x 원형)</td><td>1.00x</td><td>{weights_to_str(res_base['live_weights'])}</td></tr>",
+    ])
 
     # 9) 봉인 로그 표
     log_rows = []
@@ -974,7 +904,7 @@ def main() -> None:
         ex = r["excess_spy_pct"]
         ex_c = "pos" if str(ex).startswith("+") else ("danger" if str(ex).startswith("-") else "")
         log_rows.append(
-            f"<tr><td>{r['signal_date']}</td><td>{r['model']}</td><td>{r['risk_pct']}</td>"
+            f"<tr><td>{r['signal_date']}</td><td>{r['model']}</td><td>{r['eff_lev']}</td>"
             f"<td class='clip' title='{r['target_weights']}'>{r['target_weights']}</td>"
             f"<td>{r['entry_date'] or '대기'}</td><td>{r['eval_date'] or '대기'}</td>"
             f"<td>{r['port_ret_pct'] or '대기'}</td><td>{r['spy_ret_pct'] or '-'}</td>"
@@ -982,76 +912,78 @@ def main() -> None:
             f"<td>{r['status']}</td></tr>"
         )
 
-    # 10) Tab 3 — 시너지 · Ablation · 연도별
-    corr_taa = float(sr_sec.corr(tr))
-    corr_spy = float(sr_sec.corr(spy_r))
-    corr_qqq = float(sr_sec.corr(qqq_r))
-    sh_gain = st_b50["sharpe"] - st_taa["sharpe"]
-    cagr_gain = st_b50["cagr"] - st_taa["cagr"]
-    synergy_rows = "".join([
-        f"<tr><td><b>1호(TAA) vs 3호(Sector) 일간 상관계수</b></td><td class='org'>{corr_taa:+.2f}</td><td>SPY {corr_spy:+.2f} / QQQ {corr_qqq:+.2f}</td></tr>",
-        f"<tr><td>합산(50:50) CAGR · 샤프 변화</td><td class='pos'>{cagr_gain:+.2f}%p / {sh_gain:+.2f}</td><td>1호 단독({st_taa['cagr']:+.2f}% · {st_taa['sharpe']:.2f}) 대비</td></tr>",
-        f"<tr><td>합산(50:50) MDD · 회복기간</td><td class='ok'>{st_b50['mdd']:.1f}% / {st_b50['mdd_dur_days']}일</td><td>1호 단독({st_taa['mdd']:.1f}% / {st_taa['mdd_dur_days']}일) 대비</td></tr>",
-        f"<tr><td>Sector 단독 평균 주식 노출</td><td>{st_sec['avg_exp']:.1f}%</td><td>약세 구간 SHY 자동 대피 비율 반영</td></tr>",
+    # 10) Tab 3 — 켈리 진단 · 레버리지 사다리 Ablation · 연도별
+    vol_ratio_spy = st_eq2["vol"] / st_spy["vol"] if st_spy["vol"] > 0 else 1.0
+    cagr_boost = st_eq2["cagr"] - st_base["cagr"]
+    sh_diff = st_eq2["sharpe"] - st_base["sharpe"]
+    kelly_rows = "".join([
+        f"<tr><td><b>원형 TAA 전체 OOS Full-Kelly / Half-Kelly</b></td><td class='ok'>{full_k:.2f}x / {half_k:.2f}x</td><td>Half-Kelly 이하가 장기 파산 방지 안전선</td></tr>",
+        f"<tr><td>SmartLev Eq2x 평균 / 최대 실효배수</td><td class='org'>{st_eq2['avg_lev']:.2f}x / {float(res_eq2['eff_lev'].iloc[oos_slice].max()):.2f}x</td><td>SHY·비미국 자산 구간 자동 축소</td></tr>",
+        f"<tr><td>원형 대비 CAGR 증폭 · 샤프 변화</td><td class='pos'>{cagr_boost:+.2f}%p / {sh_diff:+.2f}</td><td>실제 SSO/QLD 차입·변동성 끌림 차감 후 순효과</td></tr>",
+        f"<tr><td>연 변동성 체급 (vs SPY 17.8%)</td><td>{st_eq2['vol']:.1f}% ({vol_ratio_spy:.2f}배)</td><td>QQQ({st_qqq['vol']:.1f}%) 대비 변동성 체급 비교</td></tr>",
     ])
 
     ablation_items = [
-        ("기준: Sector v1.0 (Ens6 · AbsMom · InvVol · ±5%p · 10bps)", st_sec, True),
-        ("비용 2배 스트레스 (편도 20bps)", calc_metrics(sec_cost20["net_r"].iloc[oos_slice], sec_cost20["one_way_to"].iloc[oos_slice]), False),
-        ("Top 2 초집중 (Fast/Bal/Slow Top2 · AbsMom)", st_top2, False),
-        ("Top 3 분산 (Fast/Bal/Slow Top3 · AbsMom)", calc_metrics(sec_top3["net_r"].iloc[oos_slice], sec_top3["one_way_to"].iloc[oos_slice]), False),
-        ("절대모멘텀 OFF (Ens6 · 상시 100% 업종순환)", st_noabs, False),
-        ("Top 2 + 절대모멘텀 OFF (최대 공격형)", calc_metrics(sec_top2_noabs["net_r"].iloc[oos_slice], sec_top2_noabs["one_way_to"].iloc[oos_slice]), False),
-        ("동일비중 변형 (InvVol 제거)", calc_metrics(sec_eq["net_r"].iloc[oos_slice], sec_eq["one_way_to"].iloc[oos_slice]), False),
-        ("±5%p 밴드 제거 (매월 전량 교체)", calc_metrics(sec_noband["net_r"].iloc[oos_slice], sec_noband["one_way_to"].iloc[oos_slice]), False),
+        ("TAA v2.2 원형 (1.0x 무레버리지)", st_base, False),
+        ("SmartLev 1.5x Eq (SPY/SSO · QQQ/QLD 반반)", st_eq15, False),
+        ("기준: SmartLev Eq2x (SPY→SSO · QQQ→QLD · 10bps)", st_eq2, True),
+        ("비용 2배 스트레스 (Eq2x · 편도 20bps)", calc_metrics(res_eq2_c20["net_r"].iloc[oos_slice], res_eq2_c20["one_way_to"].iloc[oos_slice], res_eq2_c20["eff_lev"].iloc[oos_slice]), False),
+        ("±5%p 밴드 제거 (Eq2x · 매월 전량 교체)", calc_metrics(res_eq2_nb["net_r"].iloc[oos_slice], res_eq2_nb["one_way_to"].iloc[oos_slice], res_eq2_nb["eff_lev"].iloc[oos_slice]), False),
+        ("SmartLev Multi 1.5x (+GLD/UGL · TLT/UBT 반반)", calc_metrics(res_m15["net_r"].iloc[oos_slice], res_m15["one_way_to"].iloc[oos_slice], res_m15["eff_lev"].iloc[oos_slice]), False),
+        ("SmartLev Multi 2x (+GLD→UGL · TLT→UBT)", st_m2, False),
+        ("과레버리지 경고: 3x Eq (SPY→UPRO · QQQ→TQQQ)", calc_metrics(r_eq3, res_eq3["one_way_to"].iloc[oos_slice], res_eq3["eff_lev"].iloc[oos_slice]), False),
+        ("비교: QLD 단순보유 (나스닥 2배 존버)", st_qld, False),
     ]
     ablation_rows = []
     for lbl, st, is_base in ablation_items:
         cls = " class='hl'" if is_base else ""
         sh_cls = "pos" if st["sharpe"] >= 1.0 else ("ok" if st["sharpe"] >= 0.85 else "warn")
+        to_str = f"{st['ann_to']:.0f}%" if st["ann_to"] > 0 else "-"
         ablation_rows.append(
             f"<tr{cls}><td>{lbl}</td><td>{st['cagr']:+.2f}%</td><td class='{sh_cls}'>{st['sharpe']:.2f}</td>"
-            f"<td>{st['mdd']:.1f}%</td><td>{st['mdd_dur_days']}일</td><td>{st['ann_to']:.0f}%</td></tr>"
+            f"<td>{st['mdd']:.1f}%</td><td>{st['avg_lev']:.2f}x</td><td>{to_str}</td></tr>"
         )
 
     yr_df = pd.DataFrame({
-        "sec": sr_sec, "top2": sr_top2, "noabs": sr_noabs, "taa": tr, "spy": spy_r, "qqq": qqq_r,
+        "eq2": r_eq2, "m2": r_m2, "base": r_base, "sso": r_sso, "spy": r_spy, "qqq": r_qqq,
     })
     yr_rets = ((1.0 + yr_df).resample("YE").prod() - 1.0) * 100.0
     yearly_rows = []
     for dt_y, row_y in yr_rets.tail(10).iterrows():
         yr_lbl = str(dt_y.year) + (" (YTD)" if dt_y.year == close_df.index[-1].year else "")
         cells = []
-        for col in ("sec", "top2", "noabs", "taa", "spy", "qqq"):
+        for col in ("eq2", "m2", "base", "sso", "spy", "qqq"):
             v = float(row_y[col])
             cc = "pos" if v > 0 else ("danger" if v < 0 else "")
             cells.append(f"<td class='{cc}'>{v:+.1f}%</td>")
         yearly_rows.append(f"<tr><td><b>{yr_lbl}</b></td>{''.join(cells)}</tr>")
 
-    if len(sr_sec) > 756 + 126:
-        sh_e = float((sr_sec.iloc[:-756].mean() / sr_sec.iloc[:-756].std()) * np.sqrt(252.0))
-        sh_r = float((sr_sec.iloc[-756:].mean() / sr_sec.iloc[-756:].std()) * np.sqrt(252.0))
+    if len(r_eq2) > 756 + 126:
+        sh_e = float((r_eq2.iloc[:-756].mean() / r_eq2.iloc[:-756].std()) * np.sqrt(252.0))
+        sh_r = float((r_eq2.iloc[-756:].mean() / r_eq2.iloc[-756:].std()) * np.sqrt(252.0))
         consistency_note = (
-            f"* Sector v1.0 기간 일관성: 이전 OOS 샤프 <b>{sh_e:.2f}</b> vs 최근 3년 샤프 <b>{sh_r:.2f}</b> | "
-            f"현재 낙폭 지속: {st_sec['cur_dd_days']}거래일 (합산 50:50: {st_b50['cur_dd_days']}거래일)"
+            f"* SmartLev Eq2x 기간 일관성: 이전 OOS 샤프 <b>{sh_e:.2f}</b> vs 최근 3년 샤프 <b>{sh_r:.2f}</b> | "
+            f"현재 낙폭 지속: {st_eq2['cur_dd_days']}거래일 (Multi 2x: {st_m2['cur_dd_days']}거래일)"
         )
     else:
-        consistency_note = f"* Sector v1.0 현재 낙폭 지속: {st_sec['cur_dd_days']}거래일"
+        consistency_note = f"* SmartLev Eq2x 현재 낙폭 지속: {st_eq2['cur_dd_days']}거래일"
 
     eq_df = pd.DataFrame({
-        "sec": st_sec["equity"] * 100.0,
-        "top2": st_top2["equity"] * 100.0,
-        "noabs": st_noabs["equity"] * 100.0,
-        "b50": st_b50["equity"] * 100.0,
+        "eq2": st_eq2["equity"] * 100.0,
+        "m2": st_m2["equity"] * 100.0,
+        "eq15": st_eq15["equity"] * 100.0,
+        "sso": st_sso["equity"] * 100.0,
+        "base": st_base["equity"] * 100.0,
         "qqq": st_qqq["equity"] * 100.0,
         "spy": st_spy["equity"] * 100.0,
     }).resample("W-FRI").last().dropna()
     chart_payload = {
         "labels": [d.strftime("%Y-%m-%d") for d in eq_df.index],
-        "sec": [round(float(x), 2) for x in eq_df["sec"]],
-        "top2": [round(float(x), 2) for x in eq_df["top2"]],
-        "noabs": [round(float(x), 2) for x in eq_df["noabs"]],
-        "b50": [round(float(x), 2) for x in eq_df["b50"]],
+        "eq2": [round(float(x), 2) for x in eq_df["eq2"]],
+        "m2": [round(float(x), 2) for x in eq_df["m2"]],
+        "eq15": [round(float(x), 2) for x in eq_df["eq15"]],
+        "sso": [round(float(x), 2) for x in eq_df["sso"]],
+        "base": [round(float(x), 2) for x in eq_df["base"]],
         "qqq": [round(float(x), 2) for x in eq_df["qqq"]],
         "spy": [round(float(x), 2) for x in eq_df["spy"]],
     }
@@ -1068,10 +1000,11 @@ def main() -> None:
         .replace("__REGIME_BADGE__", regime_badge)
         .replace("__WEIGHT_BARS__", "".join(weight_bars))
         .replace("__SUB_ROWS__", "".join(sub_rows))
-        .replace("__SCAN_ROWS__", "".join(scan_rows))
-        .replace("__SHY_BENCH_NOTE__", shy_bench_note)
         .replace("__LOG_ROWS__", "".join(log_rows))
-        .replace("__SYNERGY_ROWS__", synergy_rows)
+        .replace("__MAP_ROWS__", "".join(map_rows))
+        .replace("__SHY_BENCH_NOTE__", shy_bench_note)
+        .replace("__MODE_PREVIEW_ROWS__", mode_preview_rows)
+        .replace("__KELLY_ROWS__", kelly_rows)
         .replace("__ABLATION_ROWS__", "".join(ablation_rows))
         .replace("__YEARLY_ROWS__", "".join(yearly_rows))
         .replace("__CONSISTENCY_NOTE__", consistency_note)
@@ -1082,10 +1015,10 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
     print(
-        f"Generated {out_path} (Sector {MODEL_VERSION}) | LookAhead={la['passed']} | "
-        f"Ens6 CAGR={st_sec['cagr']:+.2f}% Sharpe={st_sec['sharpe']:.2f} MDD={st_sec['mdd']:.1f}% | "
-        f"Top2 CAGR={st_top2['cagr']:+.2f}% Sharpe={st_top2['sharpe']:.2f} | "
-        f"NoAbs CAGR={st_noabs['cagr']:+.2f}% Sharpe={st_noabs['sharpe']:.2f}"
+        f"Generated {out_path} (SmartLev {MODEL_VERSION}) | LookAhead={la['passed']} | "
+        f"Eq2x CAGR={st_eq2['cagr']:+.2f}% Sharpe={st_eq2['sharpe']:.2f} MDD={st_eq2['mdd']:.1f}% AvgLev={st_eq2['avg_lev']:.2f}x | "
+        f"Multi2x CAGR={st_m2['cagr']:+.2f}% Sharpe={st_m2['sharpe']:.2f} MDD={st_m2['mdd']:.1f}% | "
+        f"HalfKelly={half_k:.2f}x"
     )
 
 
