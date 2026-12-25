@@ -1,2 +1,2 @@
 ﻿signal_date,model,eff_lev,target_weights,entry_date,eval_date,port_ret_pct,spy_ret_pct,qqq_ret_pct,excess_spy_pct,status,logged_at_kst
-2026-11-30,SmartLev_Eq2x,1.00x,SHY:86.1% | EWY:13.9%,2026-12-01,2026-12-21,-0.27%,-0.70%,+1.37%,+0.43%,보유중(15d),2026-12-21 21:35 KST
+2026-11-30,SmartLev_Eq2x,1.00x,SHY:86.1% | EWY:13.9%,2026-12-01,2026-12-24,-0.26%,+0.49%,+1.79%,-0.75%,보유중(18d),2026-12-21 21:35 KST
